@@ -1,214 +1,205 @@
-<div align="center">
-
-# Soccer4D: Monocular 4D Match Reconstruction via VLM-Guided Physics
-
-[![Licenses](https://img.shields.io/badge/Licenses-See%20notices-blue.svg)](third_party/README.md)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
-[![Interactive Demo](https://img.shields.io/badge/Demo-Interactive_3D_Portal-7c3aed.svg)](demo/index.html)
-[![Assets](https://img.shields.io/badge/Assets-5_Categorized_Packs-059669.svg)](docs/ASSETS.md)
-
-<p>
-  <a href="#-interactive-demo">Interactive 3D Demo</a> •
-  <a href="#-repository-structure">Directory Structure</a> •
-  <a href="#-download-categorized-asset-packs">Asset Packs</a> •
-  <a href="#-quickstart">Quickstart</a> •
-  <a href="#-rendering-styles">Rendering Styles</a> •
-  <a href="#-testing">Testing</a>
+<h1 align="center">Soccer4D</h1>
+<p align="center"><strong>Monocular Match Reconstruction via Specialist Perception and Vision-Language Reasoning</strong></p>
+<p align="center">
+  <a href="https://soccer4d.github.io/">Project page</a> ·
+  <a href="https://soccer4d.github.io/#interactive-examples">Interactive demo</a> ·
+  <a href="https://soccer4d.github.io/#abstract">Abstract</a> ·
+  <a href=".agents/skills/soccer-3d-reconstruction/SKILL.md">Reconstruction Skill</a> ·
+  <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-The interactive demo includes four illustrated pipeline steps after installing asset pack 05.
+**Soccer4D turns a single broadcast clip into a 3D replay you can explore over time.** It estimates the ball’s path and each player’s position and body pose in the same pitch coordinates. Pause at a shot, rotate behind the striker, and check where the ball was relative to the kicking foot. The broadcast and the 3D scene stay on the same frame.
 
-</div>
+<p align="center">
+  <a href="https://soccer4d.github.io/#motion"><img width="32%" alt="Player poses during a volley" src="https://soccer4d.github.io/replay/lab/pose.jpg"></a>
+  <a href="https://soccer4d.github.io/#trajectory"><img width="32%" alt="3D ball flight above the pitch" src="https://soccer4d.github.io/replay/lab/flight.jpg"></a>
+  <a href="https://soccer4d.github.io/#interactive-examples"><img width="32%" alt="Replay from behind the player" src="https://soccer4d.github.io/replay/lab/orbit.jpg"></a>
+</p>
 
----
+**Try it in your browser.** Open [the volley at frame 114](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples). Step through the contact, then drag the 3D view to see the spacing between players. Explore [3D player meshes](https://soccer4d.github.io/#motion) or scrub the [ball-height curve](https://soccer4d.github.io/#trajectory) to track a high pass during a counterattack. All five examples run in a WebGL2 browser without installing models.
 
-## Overview
+## How Soccer4D reconstructs a play
 
-**Soccer 3D Reconstruction** recovers full 3D stadium geometry, broadcast camera intrinsics/extrinsics, 3D ball trajectories, and SMPL-X player meshes from a **single monocular broadcast soccer video**, then upgrades player visuals with real-human UV textures and supports synchronized multi-style rendering:
+**Did the player touch the ball?** In the 50 fps example from the paper, the ball leaves a player’s foot at frame 062. At frame 096 it overlaps another player in the image. The surrounding frames show no touch. The next contact is a left-footed volley at frame 104. The ball stays in flight for 0.84 seconds. Splitting it at frame 096 would introduce a false change of motion.
 
-1. **Unified Monocular Perception (`soccer_recon/perception/`)**: Single-pass 2D detection (players, goalkeepers, referees, ball), box-guided 3D SMPL-X mesh estimation, and causal monocular ball-height prediction.
-2. **Pitch-Line Camera Calibration (`soccer_recon/calibration/`)**: PnLCalib keypoint/line calibration with 17-item geometric QC, radial distortion line refinement, and automatic pitch-texture extraction.
-3. **Physics-Guided 3D Reconstruction & Visual Review (`soccer_recon/reconstruction/`)**: Ball flight/bounce physics (`ball3d` Fit-g), ground contact optimization, optional 2D pose IK, and windowed visual review (`.agents/skills/soccer-3d-reconstruction/`).
-4. **Photorealistic Player Appearance (`soccer_recon/appearance/`)**: Drop-in 1024 px UV kit & portrait texture upgrade, relaxed articulated hands, corneal iris shader, and 1:1 FIFA standard 32-panel ball — **strictly preserving reconstructed player motion and ball trajectories**.
-5. **Multi-Style Rendering & Live 3D Web Portal (`soccer_recon/rendering/`, `demo/`)**:
-   - **WebGL2 Real-Time**: Real-time interactive browser rendering with 360° free-orbit drag, zoom, and pan.
-   - **Blender Studio**: Clean stadium-lit 4K mowed turf with 11 cm FIFA markings and symmetric floodlights.
-   - **Blender Raytracing (Cinema v2.2)**: Cycles path-traced grass relief, soft shadows, LED perimeter boards, and multi-tier stadium stands.
+1. **Calibrate the camera.** Pitch markings link image pixels to positions on the field. Tracked background features bridge short gaps in calibration.
+2. **Estimate players and ball.** A shared network detects people and the ball, estimates SMPL-X body meshes and predicts ball height. Tracking connects observations across frames.
+3. **Identify contacts and solve motion.** A vision-language model (VLM) uses frames, close-ups and motion cues to locate touches and bounces. Soccer4D fits physics models to suitable flights and rolls, combines them with the image track and height estimates, and uses reliable contact positions to refine the striking leg.
+4. **Render and review.** The agent compares the broadcast with projected skeletons and a WebGL render from the broadcast camera. It revisits ambiguous contacts, occlusions and identity changes, then checks the revised motion from another angle.
 
----
+A close match in the broadcast view can still hide a depth error. At a shallow camera angle, a small error in ball height can shift its estimated position by several metres. Check occluded intervals and depth warnings before using the exported tracks for analysis.
 
-## Interactive Demo
+## Choose a starting point
 
-Install the six-scene [demo asset pack](docs/ASSETS.md) and start the player from the repository root.
+| Goal | What you need |
+| --- | --- |
+| [Explore five plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
+| [Reconstruct a new clip](#reconstruct-your-own-clip) | The code in this repository, asset packs 01–03 and a vision-capable agent or API. |
+| [Replay a saved reconstruction](#replay-a-saved-reconstruction) | A review bundle and its matching source frames. No new model calls. |
+| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the five online plays, or pack 05 for the separate six-scene gallery. |
 
-```bash
-python scripts/setup_assets.py --packages-dir /path/to/release_packages --only 05_
-python demo/serve.py 8765 --local
-```
+## Reconstruct your own clip
 
-Open [Soccer4D on localhost](http://127.0.0.1:8765/). Selecting a thumbnail changes the current scene in place. The browser loads one match at a time.
+Choose one continuous shot with visible pitch markings. For a first run, use a few seconds around a pass or shot. Keep the original frame rate and use a fresh output directory for each run.
 
-- Drag the 3D scene to orbit, scroll to zoom and right-drag to pan. Select the broadcast camera for alignment or the overhead view for positioning.
-- The left panel wipes between the broadcast and the same-camera render every 4.8 seconds. Drag the divider to inspect a particular region or switch auto wipe back on to resume. The right-hand 3D scene stays interactive on the same timeline. Narrow screens stack the two panels.
-- Use the key moment button to pause at a selected touch or pass, then step one frame at a time.
-- Choose **Original ↔ Revised** in any of the six scenes to wipe between WebGL versions while inspecting the revised mesh on the right. The [six-scene report](demo/acceptance.html) links to the visual checks and fitting records in pack 05. Blender videos show the original motion. The interactive WebGL camera uses a separate stadium shader.
-- Direct links accept a one-based scene number and a zero-based frame offset. Try [the volley at frame 114](http://127.0.0.1:8765/?scene=2&frame=114&camera=orig) or [the save at frame 137](http://127.0.0.1:8765/?scene=3&view=revision&frame=137).
-- For a local package check, run `python scripts/check_demo.py --decode-all` with OpenCV installed. With the site running and Node.js and Playwright available, run `node scripts/check_demo_browser.cjs http://127.0.0.1:8765/index.html` to verify the active WebGL animation buffers. For scene 4 the displayed source frame starts at F150 while playback starts at 0 s.
+### 1. Get the assets
 
----
+**Public download links for the RC3 archives are pending.** To reconstruct a new clip, obtain packs **01, 02 and 03** from the project maintainers. You can run the five public examples without any of these packs. The [asset manifest](docs/ASSETS.md) lists filenames, sizes and SHA-256 checksums.
 
-## Repository Structure
+| Archive | Contents | When to use |
+| --- | --- | --- |
+| `01_weights_perception_calib.tar.gz` | Perception and camera calibration weights | New clips |
+| `02_weights_smplx_body.tar.gz` | Neutral SMPL-X body model and mean pose parameters | New clips |
+| `03_assets_player_appearance.tar.gz` | Player meshes, kit templates and textures | New clips |
+| `04_assets_blender_stadium.tar.gz` | Stadium assets for Blender | Optional offline rendering |
+| `05_demo_clips_bundle.tar.gz` | A separate six-scene gallery and review records | Optional local examples |
 
-```text
-.
-├── soccer_recon/                # Core Python package organized by functional stage
-│   ├── perception/              # Unified YOLO + 3D SMPL-X mesh head + ball-height head
-│   ├── calibration/             # PnLCalib wrapper, pitch-line refiner, pitch texture extractor
-│   ├── reconstruction/          # Ball physics, player pose engine, visual review & export bundle
-│   ├── appearance/              # Real-human UV atlas, portrait/iris shader, kit generator, hands
-│   └── rendering/               # WebGL2 video renderer, Blender v1, Blender Cinema v2.2 raytracing
-├── scripts/                     # Clean CLI entrypoints & asset verification/unpacker
-│   ├── setup_assets.py          # Verify SHA256 checksums and unpack categorized release packages
-│   ├── preprocess.py            # Stage 0: monocular detection + PnLCalib + pitch refinement
-│   ├── reconstruct.py           # Stage 1: 3D ball trajectory & player pose reconstruction
-│   ├── visual_review.py         # Windowed source / mesh review and frozen-fit replay
-│   ├── api_reconstruct.py       # End-to-end VLM-assisted API reconstruction pipeline
-│   ├── upgrade_appearance.py    # Photorealistic player UV/face/kit upgrade (motion-preserving)
-│   ├── render_webgl.py          # Render WebGL2 real-time MP4 videos
-│   ├── render_blender.py        # Multi-GPU Blender Studio / Raytracing launcher
-│   ├── review_frames.py         # Optional diagnostic outside the standard Chat workflow
-│   └── verify_perception.py     # Optional GPU smoke verification for perception modules
-├── configs/
-│   ├── detector/                # YOLO11x P2/P3 detector architecture configs
-│   └── vlm_api_config.example.yaml
-├── web_template/                # Standalone per-clip WebGL2 3D viewer template
-├── demo/                        # Interactive replay gallery and HTTP server with range support
-├── .agents/skills/              # Workspace Skill and visual review instructions
-├── docs/                        # Pipeline guide, visual review docs, assets & Blender guides
-├── tests/                       # Pytest regression tests
-└── third_party/                 # PnLCalib inference subset, attribution and licenses
-```
+### 2. Install the environment
 
----
-
-## Download Categorized Asset Packs
-
-For training data and extra annotation inputs see [Dataset preparation](docs/DATASETS.md). For new video reconstruction use packs 01, 02 and 03. Extract the packs in the source checkout before following the quickstart. Pack 04 supplies Blender stadium assets. Pack 05 is a separate six-scene reference demo. Its historical playback checks do not establish pose accuracy.
-
-
-To keep the Git repository lightweight and CodeHub/GitHub friendly, all large model weights, SMPL-X binaries, appearance libraries, and demo videos are packaged separately by category. See [`docs/ASSETS.md`](docs/ASSETS.md) for full SHA256 checksums, contents and verification instructions. Public download URLs are pending. Use the matching RC3 archives from your project maintainer.
-
-| # | Package Archive | Size | Extracts To | Required For |
-|---|---|---:|---|---|
-| 01 | `01_weights_perception_calib.tar.gz` | 842.8 MiB | `weights/` | Monocular video preprocessing (`soccer_yolo_unified.pt`, PnLCalib `SV_kp`/`SV_lines`, `yolo11l-pose.pt`) |
-| 02 | `02_weights_smplx_body.tar.gz` | 103.7 MiB | `assets/smplx/` | 3D SMPL-X rigging & mean params *(requires [SMPL-X license](https://smpl-x.is.tue.mpg.de/))* |
-| 03 | `03_assets_player_appearance.tar.gz` | 13.6 MiB | `assets/appearance/` | Photorealistic UV meshes, 25-face library & reference kits |
-| 04 | `04_assets_blender_stadium.tar.gz` | 1.1 MiB | `assets/stadium/` | Lusail / UCL LED boards & crowd stand textures for Blender |
-| 05 | `05_demo_clips_bundle.tar.gz` | 239.0 MiB | `demo/assets/` | Six broadcasts, original renders and meshes, six reviewed WebGL replays and their audit records |
-
-### Verify & Unpack Automatically
-
-Place any subset (or all 5) of the downloaded `.tar.gz` archives alongside `SHA256SUMS.txt` in a folder and run:
+This example uses Linux, Bash and Python 3.10. Run subsequent commands from the repository root. Inference defaults to `cuda:0`. Use PyTorch and torchvision builds compatible with your GPU and driver. Visual review requires Chromium with WebGL2. Install FFmpeg for video export.
 
 ```bash
-# Unpack all downloaded packages with SHA256 verification
-python scripts/setup_assets.py --packages-dir /path/to/release_packages
-
-# Example: unpack ONLY the interactive web demo bundle (239.01 MiB)
-python scripts/setup_assets.py --packages-dir /path/to/release_packages --only 05_
-```
-
----
-
-## Quickstart
-
-### 1. Environment Setup
-
-```bash
-conda create -n soccer python=3.10 -y
-conda activate soccer
+git clone https://github.com/Soccer4D/Soccer4D.git
+cd Soccer4D
+conda create -n soccer4d python=3.10 -y
+conda activate soccer4d
 python -m pip install -e ".[review]"
 python -m playwright install chromium
 ```
 
-The review extra provides Python Playwright. Install Chromium once as shown above. For the test suite use `python -m pip install -e ".[dev]"`. Video encoding also uses FFmpeg. Blender is only needed for the two offline Blender styles. The tested Linux environment used Python 3.10, PyTorch 2.4.0, torchvision 0.19.0, Ultralytics 8.4.229 and NumPy 2.2.6. Match the PyTorch build to your hardware.
+Set `PACKS` to the directory containing the archives. The installer checks each selected file against the [pinned checksums](configs/asset_checksums.txt) before extracting it. It does not download files.
 
-### 2. Reconstruct with a Chat agent
+```bash
+PACKS=/path/to/release_packages
+python scripts/setup_assets.py --packages-dir "$PACKS" --only 01_ 02_ 03_
+```
 
-Run the source checkout from its root. The export templates, detector configs and calibration sources are repository files. Keep the paper site in `demo/` separate from the runtime viewer in `web_template/`.
+### 3. Reconstruct in Chat (recommended)
 
-Use the [workspace Skill](.agents/skills/soccer-3d-reconstruction/SKILL.md) and its [visual review guide](.agents/skills/soccer-3d-reconstruction/visual-review.md). In a new chat, replace the four placeholders below.
+Open the cloned repository in Codex or Antigravity with a vision-capable agent that can run commands in the environment above. Replace the four placeholders and send this prompt. If the agent cannot find the workspace Skill, ask it to read [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md) in the same workspace.
+
+> Follow the `soccer-3d-reconstruction` Skill to reconstruct a 3D soccer scene from frame `<start>` through frame `<end>` of `<video or frame directory>` at `<fps>` fps. Compare the original footage, predicted skeletons and broadcast-camera renders window by window. Complete two rounds of visual review, save the reproducibility bundle and start a local web preview.
+
+<details>
+<summary>Chinese prompt</summary>
 
 > 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。逐窗对比原画、预测骨架与原机位渲染，完成两轮视觉复核，保存复现包并启动本地网页预览。
 
-For a single planning window, the agent creates `vlm_plan.json` after inspecting the Stage 0 visual pack. Longer inputs require per-window plans and the merge step described in the Skill.
+</details>
+
+Frame ranges include both endpoints. Video indices start at 0. For an image sequence, use the frame IDs in the filenames. For example, frames 0–99 at 25 fps cover four seconds.
+
+The agent plans segments of about 4.5 seconds with 1 second of overlap. Visual review then uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparison starts with up to eight frames per window and automatically adds frames for players whose brief appearances would otherwise be missed. The reviewer can request more detail. Review can end early if a round produces no changes. See `review_run.json` for the actual rounds and the [review protocol](.agents/skills/soccer-3d-reconstruction/visual-review.md) for the evidence format.
+
+<details>
+<summary>Run the pipeline with a vision API instead</summary>
+
+Copy the configuration once. Set the model and endpoint in the `example` profile and provide its `OPENAI_API_KEY` through your environment. The API route sends images to the configured provider and can incur charges. Use footage you have permission to share.
 
 ```bash
-W=outputs/my_clip
-V=outputs/my_clip_reviewed
-python scripts/preprocess.py --video /path/to/clip.mp4 --fps 25 --work-dir "$W"
-# Inspect the Stage 0 sheets and write the plan before continuing.
-python scripts/reconstruct.py --work-dir "$W" --fps 25 --plan "$W/vlm_plan.json" --fitg-check
-python scripts/reconstruct.py --work-dir "$W" --fps 25 --plan "$W/vlm_plan.json"
-python scripts/visual_review.py --review-base "$W" --work-dir "$V" --review-window 60 --review-rounds 2 --review-steps 260
+cp -n configs/vlm_api_config.example.yaml configs/vlm_api_config.yaml
 ```
 
-Review up to 60 source frames per window. The agent reads both prompt files and the four image sheets listed in `review_requests/pending.json`. The ball sheet includes a crop from every source frame. The original-camera WebGL comparison starts with up to eight selected frames per window, prioritizing contacts and nearby frames. Short player tracks can add more frames. Request `detail_frames` for ambiguous motion, contacts or occlusions.
-
-Save the visual findings in each window's `reply.json` and repeat the same command to apply them. Review the updated renders in the second round. If no change is made the runner can stop early. Report the actual rounds in `review_run.json` and inspect the final QA images. Keep the initial replay and the reviewed replay separate.
-
-For alternative entry points see [the guide](docs/GUIDE.md) and [review and reproduction](docs/VISUAL_REVIEW.md).
-
-### 3. Upgrade Player Appearance (Zero Motion Change)
-
-The Skill ends with the reviewed replay. To apply the optional high-resolution kits and faces, copy that replay to a fresh folder. Keep the original review and its checksums intact. Check the upgraded version against the source before sharing it.
+After configuring the provider, run the following command for the first 100 frames of a 25 fps clip. For numbered images, replace `--video /path/to/clip.mp4` with `--images-dir /path/to/frames` and adjust the frame IDs.
 
 ```bash
-python -c "import shutil; shutil.copytree('outputs/my_clip_reviewed/web', 'outputs/my_clip_presentation/web')"
-python scripts/upgrade_appearance.py \
-  --web-dir outputs/my_clip_presentation/web \
-  --theme auto
+python scripts/api_reconstruct.py \
+  --config configs/vlm_api_config.yaml --model-name example \
+  --video /path/to/clip.mp4 --frame-start 0 --frame-end 99 --fps 25 \
+  --work-dir outputs/clip --visual-review \
+  --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-### 4. Render Multi-Style Videos
+The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outputs/clip/web/`. To resume an interrupted review, use `--review-base outputs/clip/initial` with the same work directory and review settings, omitting the raw input and frame options. See `api_usage.json` for the request count.
+
+</details>
+
+### 4. Inspect the result
+
+The Chat workflow starts a local preview. To reopen it, point the server at the reviewed `web/` directory reported by the agent. For the API example above, run the command below and open [localhost:8739](http://127.0.0.1:8739/).
 
 ```bash
-# WebGL2 Real-Time Video
-python scripts/render_webgl.py --web-dir outputs/my_clip_presentation/web --out-mp4 outputs/my_clip_presentation/webgl_realtime.mp4
-
-# Blender Studio Render (requires Blender 4.2+)
-python scripts/render_blender.py --renderer v1 --web-dir outputs/my_clip_presentation/web --out-dir outputs/my_clip_presentation/blender_v1
-
-# Blender Raytracing (Cinema v2.2) (multi-GPU Cycles)
-python scripts/render_blender.py --renderer raytrace --web-dir outputs/my_clip_presentation/web --out-dir outputs/my_clip_presentation/blender_rt
+python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
 ```
 
-See [`docs/BLENDER_RENDERING.md`](docs/BLENDER_RENDERING.md) for GPU flags, lighting presets, and render speed tips.
+| In the reviewed output directory | What to check |
+| --- | --- |
+| `web/` and `qa/` | Match frame IDs and timing to the source. Check foot–ball contact, occlusions and identities at segment boundaries. |
+| `reconstruct_summary.json` and `review_run.json` | Inspect depth warnings, the median reprojection error with its observation count, and the changes made in each pass. |
+| `web/tracks.csv` and `web/camera.json` | Ball rows distinguish `visible`, `estimated` and `offscreen`. Player positions are marked `ground_estimate`. The camera file contains per-frame parameters. |
+| `web/scene.glb` | Open the exported animation in a glTF viewer. The glTF camera uses a pinhole model. |
+| `review_bundle/` | Keep this with the original frames and code revision for later reproduction. |
 
----
+## Replay a saved reconstruction
 
-## Rendering Styles
-
-| Style | Engine | Highlights |
-|---|---|---|
-| **WebGL2 Real-Time** | Browser / Headless WebGL2 | Interactive 360° camera, 1024 px UV jerseys & real faces, corneal iris highlights, 1:1 FIFA ball |
-| **Blender Studio** | Blender 4.2 Cycles (Fast) | 4K mowed turf stripes, 11 cm FIFA markings, symmetric stadium floodlights |
-| **Blender Raytracing** | Blender 4.2 Cinema v2.2 | Physically based grass bump & contact shadows, Lusail/UCL LED perimeter boards, tiered crowd stands |
-
----
-
-## Testing
+For the API video example, keep the frames extracted into `outputs/clip/raw_jsons/`. For image input, retain the original numbered files. The working directory can contain symbolic links to them. Preview images do not have the same checksums. After setup, point `--images-dir` at the matching source frames and choose unused paths for `outputs/replay/` and its sibling `outputs/replay_initial/`. The following command restores the saved fit without calling a vision model.
 
 ```bash
-python -m pytest -q tests/
+python scripts/visual_review.py \
+  --review-bundle outputs/clip/review_bundle \
+  --images-dir outputs/clip/raw_jsons \
+  --work-dir outputs/replay
 ```
 
-Run the core tests without a GPU. Some integration checks require the asset packs or a working Chromium WebGL2 context. Check the skip report with `python -m pytest -q -rs tests/`.
+Open `outputs/replay/review_run.json`. Check that `different_files` is empty and that `checked_files` covers the expected exports. The [reproduction guide](docs/VISUAL_REVIEW.md) also covers refitting and updating a pitch.
 
----
+## Run the demos locally
 
-## Acknowledgements & License
+**Five plays from the project page.** The website repository contains the static viewer and its media. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
 
-- Original project code uses the [MIT License](LICENSE). Read the [distribution boundaries](docs/DATASETS.md#distribution-boundaries) before sharing bundled components.
-- Camera calibration builds upon [PnLCalib](third_party/PnLCalib/LICENSE); 3D ball trajectory optimization builds upon [ball3d](third_party/ball3d/LICENSE).
-- SMPL-X body model files (`02_weights_smplx_body.tar.gz`) remain subject to the official [SMPL-X license](https://smpl-x.is.tue.mpg.de/).
+```bash
+git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
+python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
+```
+
+**Six local examples from pack 05.** Stop the previous server with Ctrl+C. From the reconstruction repository root, set `PACKS` as above, then run the commands below. Visit [the gallery](http://127.0.0.1:8765/) on the same port.
+
+```bash
+python scripts/setup_assets.py --packages-dir "$PACKS" --only 05_
+python demo/serve.py 8765 --local
+```
+
+## Render a replay
+
+WebGL, Blender V1 and Blender Ray Tracing use the same player motion, ball trajectory and cameras. Switching renderers requires no new reconstruction. To capture the WebGL replay, use the reviewed `web/` directory.
+
+```bash
+python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip/replay.mp4
+```
+
+<details>
+<summary>Render both Blender versions</summary>
+
+Install Blender 4.2 and FFmpeg. Set `BLENDER_BIN` to your Blender executable. The example uses GPU 0 and pack 04. It prepares a separate presentation copy so the checked reconstruction remains unchanged.
+
+```bash
+export BLENDER_BIN=/path/to/blender
+python scripts/setup_assets.py --packages-dir "$PACKS" --only 04_
+python -c "import shutil; shutil.copytree('outputs/clip/web', 'outputs/presentation/web')"
+python scripts/upgrade_appearance.py --web-dir outputs/presentation/web --theme auto
+```
+
+```bash
+python scripts/render_blender.py --renderer v1 --web-dir outputs/presentation/web \
+  --out-dir outputs/presentation/v1 --out-mp4 outputs/presentation/v1.mp4 --gpus 0
+```
+
+```bash
+python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentation/web \
+  --out-dir outputs/presentation/raytrace --out-mp4 outputs/presentation/raytrace.mp4 --gpus 0
+```
+
+See the [rendering guide](docs/BLENDER_RENDERING.md) for stadium themes, camera options and multi-GPU rendering.
+
+</details>
+
+## Development and licensing
+
+The [pipeline guide](docs/GUIDE.md) explains the stages and intermediate files. The implementation is under [`soccer_recon/`](soccer_recon/), command-line entry points are under [`scripts/`](scripts/) and regression tests are under [`tests/`](tests/). To run the tests in the environment above, use the following commands.
+
+```bash
+python -m pip install -e ".[dev]"
+python -m pytest -q -rs tests/
+```
+
+The original Soccer4D code is available under the [MIT License](LICENSE). [Third-party components](third_party/README.md) retain their own licenses, including [PnLCalib](third_party/PnLCalib/LICENSE) and [ball3d](third_party/ball3d/LICENSE). Model weights, SMPL-X data, textures and broadcast footage have separate terms. Review the [distribution boundaries](docs/DATASETS.md#distribution-boundaries) before sharing assets or results.
