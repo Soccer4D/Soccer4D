@@ -16,7 +16,7 @@
   <a href="https://soccer4d.github.io/#interactive-examples"><img width="32%" alt="Replay from behind the player" src="https://soccer4d.github.io/replay/lab/orbit.jpg"></a>
 </p>
 
-**Try it in your browser.** Open [the volley at frame 114](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples). Step through the contact, then drag the 3D view to see the spacing between players. Explore [3D player meshes](https://soccer4d.github.io/#motion) or scrub the [ball-height curve](https://soccer4d.github.io/#trajectory) to track a high pass during a counterattack. All five examples run in a WebGL2 browser without installing models.
+**Try it in your browser.** Open [the volley at frame 114](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples). Step through the contact, then drag the 3D view to see the spacing between players. Explore [3D player meshes](https://soccer4d.github.io/#motion) or scrub the [ball-height curve](https://soccer4d.github.io/#trajectory) to track a high pass during a counterattack. All four examples run in a WebGL2 browser without installing models.
 
 ## How Soccer4D reconstructs a play
 
@@ -33,10 +33,10 @@ A close match in the broadcast view can still hide a depth error. At a shallow c
 
 | Goal | What you need |
 | --- | --- |
-| [Explore five plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
+| [Explore four plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
 | [Reconstruct a new clip](#reconstruct-your-own-clip) | The code in this repository, asset packs 01–03 and a vision-capable agent or API. |
 | [Replay a saved reconstruction](#replay-a-saved-reconstruction) | A review bundle and its matching source frames. No new model calls. |
-| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the five online plays, or pack 05 for the separate six-scene gallery. |
+| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the four online plays, or pack 05 for the separate six-scene gallery. |
 
 ## Reconstruct your own clip
 
@@ -44,7 +44,7 @@ Choose one continuous shot with visible pitch markings. For a first run, use a f
 
 ### 1. Get the assets
 
-**Public download links for the RC3 archives are pending.** To reconstruct a new clip, obtain packs **01, 02 and 03** from the project maintainers. You can run the five public examples without any of these packs. The [asset manifest](docs/ASSETS.md) lists filenames, sizes and SHA-256 checksums.
+**Public download links for the RC3 archives are pending.** To reconstruct a new clip, obtain packs **01, 02 and 03** from the project maintainers. You can run the four public examples without any of these packs. The [asset manifest](docs/ASSETS.md) lists filenames, sizes and SHA-256 checksums.
 
 | Archive | Contents | When to use |
 | --- | --- | --- |
@@ -145,7 +145,7 @@ Open `outputs/replay/review_run.json`. Check that `different_files` is empty and
 
 ## Run the demos locally
 
-**Five plays from the project page.** The website repository contains the static viewer and its media. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
+**Four plays from the project page.** The website repository contains the static viewer and its media. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
 
 ```bash
 git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site

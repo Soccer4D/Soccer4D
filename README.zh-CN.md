@@ -16,7 +16,7 @@
   <a href="https://soccer4d.github.io/#interactive-examples"><img width="32%" alt="从球员身后回看比赛" src="https://soccer4d.github.io/replay/lab/orbit.jpg"></a>
 </p>
 
-**直接在浏览器里试试。** 打开[凌空抽射的第 114 帧](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples)，逐帧查看触球过程，再拖动三维视角观察球员间距。你也可以查看[三维人体网格](https://soccer4d.github.io/#motion)，或拖动[球高曲线](https://soccer4d.github.io/#trajectory)，查看一次快速反击中的高空传球。支持 WebGL2 的浏览器可以直接体验全部五段演示，无需安装模型。
+**直接在浏览器里试试。** 打开[凌空抽射的第 114 帧](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples)，逐帧查看触球过程，再拖动三维视角观察球员间距。你也可以查看[三维人体网格](https://soccer4d.github.io/#motion)，或拖动[球高曲线](https://soccer4d.github.io/#trajectory)，查看一次快速反击中的高空传球。支持 WebGL2 的浏览器可以直接体验全部四段演示，无需安装模型。
 
 ## 如何重建一次攻防
 
@@ -33,10 +33,10 @@
 
 | 目标 | 需要准备 |
 | --- | --- |
-| [在线体验五段比赛](https://soccer4d.github.io/#interactive-examples) | 支持 WebGL2 的浏览器，无需安装或 API 密钥。 |
+| [在线体验四段比赛](https://soccer4d.github.io/#interactive-examples) | 支持 WebGL2 的浏览器，无需安装或 API 密钥。 |
 | [重建自己的视频](#重建自己的视频) | 本仓库代码、01–03 资源包，以及支持看图的智能体或模型 API。 |
 | [复现已保存的重建结果](#复现已保存的重建结果) | 复现包及其对应的原始帧，无需重新调用模型。 |
-| [在本地运行演示](#在本地运行演示) | 在线五段请使用[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)，另一套六段本地样例使用 05 包。 |
+| [在本地运行演示](#在本地运行演示) | 在线四段请使用[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)，另一套六段本地样例使用 05 包。 |
 
 ## 重建自己的视频
 
@@ -44,7 +44,7 @@
 
 ### 1. 准备资源包
 
-**RC3 资源包的公开下载链接尚未发布。** 如需重建新视频，请向项目维护者获取 **01、02、03** 三个包。运行上面的五段公开演示无需这些资源包。[资源清单](docs/ASSETS.md)列出了文件名、大小和 SHA-256 校验值。
+**RC3 资源包的公开下载链接尚未发布。** 如需重建新视频，请向项目维护者获取 **01、02、03** 三个包。运行上面的四段公开演示无需这些资源包。[资源清单](docs/ASSETS.md)列出了文件名、大小和 SHA-256 校验值。
 
 | 资源包 | 内容 | 用途 |
 | --- | --- | --- |
@@ -138,7 +138,7 @@ python scripts/visual_review.py \
 
 ## 在本地运行演示
 
-**项目主页的五段比赛。** 网站仓库包含静态页面和演示素材。克隆后通过 HTTP 启动，打开[本机网页](http://127.0.0.1:8765/)。只需 Git、Python 3 和支持 WebGL2 的浏览器。
+**项目主页的四段比赛。** 网站仓库包含静态页面和演示素材。克隆后通过 HTTP 启动，打开[本机网页](http://127.0.0.1:8765/)。只需 Git、Python 3 和支持 WebGL2 的浏览器。
 
 ```bash
 git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
