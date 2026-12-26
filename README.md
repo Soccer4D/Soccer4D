@@ -93,12 +93,12 @@ See the [asset checklist](docs/ASSETS.md#public-download-checklist) and [player 
 
 Open the repository with an agent that can inspect images and run commands. Fill in the video path, first frame, last frame and original frame rate, then send the prompt.
 
-> Follow the `soccer-3d-reconstruction` Skill to reconstruct a 3D soccer scene from frame `<start>` through frame `<end>` of `<video or frame directory>` at `<fps>` fps. Compare the original footage, predicted skeletons and broadcast-camera renders window by window. Complete two rounds of visual review, save the reproducibility bundle and start a local web preview.
+> Follow the `soccer-3d-reconstruction` Skill to reconstruct a 3D soccer scene from frame `<start>` through frame `<end>` of `<video or frame directory>` at `<fps>` fps. Compare the footage, skeletons and broadcast-camera renders frame by frame for the selected players. Check head direction, left and right limbs, contacts and occlusion. Run up to two correction rounds, verify the final poses, report unresolved issues, save the review bundle and start a local web preview.
 
 <details>
 <summary>Chinese prompt</summary>
 
-> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。逐窗对比原画、预测骨架与原机位渲染，完成两轮视觉复核，保存复现包并启动本地网页预览。
+> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。对重点球员逐帧比较原画、骨架与原机位渲染，检查头部朝向、左右肢体、触球和遮挡。最多修正两轮，验收最终动作并说明未解决的问题，保存复现包并启动本地网页预览。
 
 </details>
 
@@ -109,7 +109,9 @@ If the agent cannot find the Skill, ask it to read [SKILL.md](.agents/skills/soc
 <details>
 <summary>How the agent reviews the reconstruction</summary>
 
-The agent plans segments of about 4.5 seconds with 1 second of overlap. Visual review then uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparison starts with up to eight frames per window and automatically adds frames for players whose brief appearances would otherwise be missed. The reviewer can request more detail. Review can end early if a round produces no changes. See `review_run.json` for the actual rounds and the [review protocol](.agents/skills/soccer-3d-reconstruction/visual-review.md) for the evidence format.
+The agent plans segments of about 4.5 seconds with 1 second of overlap. Visual review uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparisons start with up to eight frames per window and add frames for players who appear briefly.
+
+The `pose_sequence_*.jpg` pages follow selected players frame by frame, including multiple players around touches, saves and overlaps. The agent compares head close-ups and full-body motion, requests detail when needed and records `pose_checks` for each target. Review stops when a round makes no changes. If the last round changes the fit, the agent makes one read-only pass over windows with pose targets. See the [review guide](docs/VISUAL_REVIEW.md) for examples and coverage limits.
 
 </details>
 
@@ -132,7 +134,9 @@ python scripts/api_reconstruct.py \
   --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outputs/clip/web/`. To resume an interrupted review, use `--review-base outputs/clip/initial` with the same work directory and review settings, omitting the raw input and frame options. See `api_usage.json` for the request count.
+For this 100-frame example, two full rounds take four review requests, plus up to two for final verification. Each request includes all pages for its window, so more images can increase cost. Planning, conditional physics checks, detail requests and retries count separately. See `api_usage.json` for actual calls.
+
+The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outputs/clip/web/`. To resume an interrupted review, use `--review-base outputs/clip/initial` with the same work directory and review settings, omitting the raw input and frame options.
 
 </details>
 
@@ -153,6 +157,7 @@ python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
 | --- | --- |
 | `web/` and `qa/` | Match frame IDs and timing to the source. Check foot–ball contact, occlusions and identities at segment boundaries. |
 | `reconstruct_summary.json` and `review_run.json` | Inspect depth warnings, the median reprojection error with its observation count, and the changes made in each pass. |
+| `qa/pose_audit.json` | Check the [final pose status](docs/VISUAL_REVIEW.md#check-the-final-poses), missing frames and targets, unresolved errors and uncertain judgments. |
 | `web/tracks.csv` and `web/camera.json` | Ball rows distinguish `visible`, `estimated` and `offscreen`. Player positions are marked `ground_estimate`. The camera file contains per-frame parameters. |
 | `web/scene.glb` | Open the exported animation in a glTF viewer. The glTF camera uses a pinhole model. |
 | `review_bundle/` | Keep this with the original frames and code revision for later reproduction. |

@@ -1,5 +1,6 @@
 """Exercise the Chat and API CLIs with real checkpoints and a tiny portable review."""
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -112,6 +113,224 @@ def clip(tmp_path, monkeypatch):
         )
 
     return SimpleNamespace(base=base, out=out, root=out / "review_requests", run=run, invoke=invoke)
+
+
+@pytest.fixture
+def player_clip(clip):
+    """One tracked actor in both windows, with a small readable animation buffer."""
+    web = clip.base / "web"
+    data = read(web / "data.json")
+    for frame in data["frames"]:
+        frame["camera"] = {
+            "C": [0, 0, 0],
+            "R": np.eye(3).tolist(),
+            "K": [[100, 0, 100], [0, 100, 60], [0, 0, 1]],
+        }
+        frame["players"] = [
+            {
+                "id": "p7",
+                "team": "home",
+                "box": [80, 14, 120, 108],
+                "joints": {"head": [0, -1, 3], "pelvis": [0, 0, 3]},
+            }
+        ]
+    write(web / "data.json", data)
+    write(web / "motion.json", {"frames": data["frames"]})
+    write(web / "players_appearance.json", {"actors": [{"id": "p7", "kit": "home"}]})
+    # Four frames, one actor per frame. Columns are left, up and forward.
+    header = np.array([4, 4, 0, 1, 2, 3, 4], dtype="<u4").tobytes() + bytes(4)
+    transforms = np.zeros((4, 22, 3, 4), dtype="<f4")
+    transforms[:, :, :, :3] = [[0, 0, 1], [1, 0, 0], [0, 1, 0]]
+    (web / "smplx_anim.bin").write_bytes(header + transforms.tobytes())
+    export = review.export.side_effect
+
+    def render(base, folder, **options):
+        export(base, folder, **options)
+        transforms[:, 15, 0, 3] = 0.01
+        (folder / "web/smplx_anim.bin").write_bytes(header + transforms.tobytes())
+
+    review.export.side_effect = render
+    return clip
+
+
+def _verdict(folder, head="ok"):
+    (target,) = read(folder / "brief.json")["pose_targets"]
+    return {
+        "pose_checks": [
+            {
+                "id": target["id"],
+                "frame_id": target["frame_id"],
+                "head": head,
+                "torso": "ok",
+                "arms": "ok",
+                "legs": "ok",
+                "occlusion": "ok",
+                "note": f"Frames {target['start']}-{target['end']}, head {head}",
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    "result,status", [("ok", "passed"), ("fix", "needs_review"), ("uncertain", "uncertain")]
+)
+def test_chat_requires_pose_checks_and_resumes_read_only_verification(player_clip, result, status):
+    c = player_clip
+    pending = c.root / "pending.json"
+    c.run()
+    first, second = map(Path, read(pending))
+    assert (first.parent / "pose_sequence_01.jpg").is_file()
+    assert [p["frame_id"] for p in read(first.parent / "brief.json")["pose_sequence"]] == [31, 32]
+    write(first, {})
+    with pytest.raises(ValueError, match="Missing pose_checks"):
+        c.run()
+    write(first, _verdict(first.parent, "fix"))
+    with pytest.raises(ValueError, match="head_orientations"):
+        c.run()
+    review.fit.assert_not_called()
+    track = {
+        "id": "p7",
+        "keyframes": [[31, 0, -12, 0], [32, 0, -8, 0]],
+        "note": "Side profile on approach.",
+    }
+    write(first, {**_verdict(first.parent, "fix"), "pose_review": {"head_orientations": [track]}})
+    write(second, _verdict(second.parent))
+    c.run()
+    final_a, final_b = map(Path, read(pending))
+    assert final_a.parent.parent == final_b.parent.parent == c.root / "round_final"
+    assert review_images.capture_frames.call_args.args[0] == c.out
+    assert read(c.root / "round_01/audit.json")["needs_fix"] == 1
+    assert (
+        read(c.out / "pose_review/review.json")["head_orientations"][0]["keyframes"] == track["keyframes"]
+    )
+    write(final_a, {**_verdict(final_a.parent), "detail_frames": [31]})
+    with pytest.raises(ValueError, match="Final verification accepts only pose_checks"):
+        c.run()
+    write(final_a, _verdict(final_a.parent, result))
+    c.run()
+    assert read(pending) == [str(final_b)]
+    assert not (c.out / "prediction_lock.sha256").exists()
+    assert review_images.capture_frames.call_count == 2
+    write(final_b, _verdict(final_b.parent))
+    c.run()
+    review.fit.assert_called_once()
+    assert not pending.exists()
+    audit = read(c.out / "qa/pose_audit.json")
+    assert audit["status"] == status
+    assert audit["needs_fix"] == int(result == "fix")
+    assert audit["uncertain"] == int(result == "uncertain")
+    assert audit["presented_frames"] == audit["visible_frames"] == audit["actor_frames"] == 4
+    assert audit["verification_windows"] == len(audit["checks"]) == 2
+    assert (
+        audit["animation_sha256"] == hashlib.sha256((c.out / "web/smplx_anim.bin").read_bytes()).hexdigest()
+    )
+    assert read(c.out / "review_run.json")["pose_audit"]["status"] == status
+    assert read(c.out / "review_bundle/review/qa/pose_audit.json") == audit
+    assert "qa/pose_audit.json" in (c.out / "prediction_lock.sha256").read_text()
+
+
+def test_api_rejects_repeated_missing_pose_checks_without_caching(player_clip):
+    request = api.call_multimodal_api
+    request.side_effect = [("{}", {}), ('{"pose_checks":[]}', {})]
+    with pytest.raises(ValueError, match="Missing pose_checks"):
+        player_clip.run(api)
+    assert request.call_count == 2
+    assert not (player_clip.root / "round_01/window_0001/reply.json").exists()
+    assert not (player_clip.out / "prediction_lock.sha256").exists()
+    review.fit.assert_not_called()
+
+
+def test_api_retries_missing_pose_checks_and_resumes_interrupted_final_window(player_clip):
+    c = player_clip
+    request = api.call_multimodal_api
+
+    def respond(*, image_paths, **kwargs):
+        folder = image_paths[0][0].parent
+        assert image_paths[-1][0].name == "pose_sequence_01.jpg"
+        if request.call_count == 1:
+            return "{}", {}
+        if folder.parent.name == "round_final" and folder.name == "window_0002" and request.call_count == 5:
+            raise TimeoutError("final interrupted")
+        return json.dumps(_verdict(folder)), {}
+
+    request.side_effect = respond
+    with pytest.raises(TimeoutError, match="final interrupted"):
+        c.run(api)
+    assert "Missing pose_checks" in request.call_args_list[1].kwargs["user_text"]
+    assert (
+        request.call_args_list[1].kwargs["image_paths"] == request.call_args_list[0].kwargs["image_paths"]
+    )
+    final = c.root / "round_final"
+    assert set(read(final / "window_0001/reply.json")) == {"pose_checks"}
+    assert not (final / "window_0002/reply.json").exists()
+    assert not (c.out / "prediction_lock.sha256").exists()
+    interrupted = request.call_args.kwargs
+    c.run(api)
+    assert request.call_count == 6 and request.call_args.kwargs == interrupted
+    review.fit.assert_called_once()
+    usage = read(c.out / "api_usage.json")
+    assert usage["visual_review"]["pose_audit"]["status"] == "passed"
+    assert [r["request"] for r in usage["api_calls"]][-2:] == [
+        "round_final/window_0001/1",
+        "round_final/window_0002/1",
+    ]
+
+
+@pytest.mark.parametrize("when", ["resume", "export"])
+def test_chat_rejects_motion_different_from_the_reviewed_render(player_clip, when):
+    c = player_clip
+    for _ in range(2):
+        c.run()
+        for path in map(Path, read(c.root / "pending.json")):
+            write(path, _verdict(path.parent))
+    animation = c.out / "web/smplx_anim.bin"
+    if when == "resume":
+        animation.write_bytes(b"changed after capture")
+        message = "Animation changed after visual capture"
+    else:
+        render = review.export.side_effect
+
+        def changed_export(base, folder, **options):
+            render(base, folder, **options)
+            animation.write_bytes(b"changed during export")
+
+        review.export.side_effect = changed_export
+        message = "Exported motion differs from the reviewed animation"
+    with pytest.raises(ValueError, match=message):
+        c.run()
+    review.fit.assert_called_once()
+    assert not (c.out / "prediction_lock.sha256").exists()
+    assert not (c.out / "review_bundle").exists()
+
+
+@pytest.mark.parametrize("module", [review, api])
+def test_stable_player_fit_uses_latest_verdict_without_an_extra_call(player_clip, module):
+    c = player_clip
+
+    def answer(folder):
+        return _verdict(folder, "uncertain" if folder.parent.name == "round_02" else "ok")
+
+    if module is api:
+        api.call_multimodal_api.side_effect = lambda **kw: (
+            json.dumps(answer(kw["image_paths"][0][0].parent)),
+            {},
+        )
+        c.run(api, rounds=3)
+        assert api.call_multimodal_api.call_count == 4
+    else:
+        for _ in range(2):
+            c.run(rounds=3)
+            for path in map(Path, read(c.root / "pending.json")):
+                write(path, answer(path.parent))
+        c.run(rounds=3)
+    result = read(c.out / "review_run.json")
+    assert [r["changed"] for r in result["rounds"]] == [True, False]
+    assert result["pose_audit"]["verification_windows"] == 0
+    assert result["pose_audit"]["status"] == "uncertain"
+    assert result["pose_audit"]["uncertain"] == 2
+    assert not (c.root / "round_final").exists()
+    assert not (c.root / "round_03").exists()
+    review.fit.assert_called_once()
 
 
 def test_chat_resumes_partial_windows_details_and_finished_round(clip):
@@ -297,6 +516,15 @@ def test_api_restores_chat_bundle_without_provider_config_or_credentials(
     report = usage["visual_review"]
     assert usage["api_calls"] == []
     assert report["mode"] == ("refit" if refit else "frozen")
+    if refit:
+        assert "pose_audit" not in report
+        assert not (restored / "qa/pose_audit.json").exists()
+        assert (restored / "qa/prior/pose_audit.json").is_file()
+        assert (restored / "qa/prior/qa_verify.jpg").is_file()
+        assert not (restored / "web/qa/qa_verify.jpg").exists()
+    else:
+        assert report["pose_audit"] == read(clip.out / "review_run.json")["pose_audit"]
+        assert (restored / "web/qa/qa_verify.jpg").is_file()
     assert report["model_calls"] == 0
     assert report["fps"] == 50 and report["source_frames"] == 4
     assert report["checked_files"]["web/data.json"] and not report["different_files"]

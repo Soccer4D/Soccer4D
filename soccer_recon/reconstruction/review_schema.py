@@ -26,9 +26,10 @@ REVIEW_SYSTEM_PROMPT = (
 2. pose 是原图、投影骨架和渲染的同一裁剪。蓝色为身体右侧、黄色为左侧。对比预测网格初始姿态和视频，标出能辨认的头、肩、肘、腕、髋、膝、踝、脚尖等关节在原图的目标像素。尤其检查抬腿、支撑脚、双臂、朝向和触球前后。依据图像标注，避免抄写现有投影。支持的名称为 """
     + ", ".join(JOINTS)
     + """。
+逐帧跟踪同一人，分开核对头脸朝向、胸背和骨盆转向、解剖左右、支撑腿和遮挡顺序。沿前后帧追踪袖标、背号、鞋袜与蹬地脚，确认近侧肢体和远侧肢体。关节投影误差小也不能证明面向、抬头或低头正确。逐帧比较发际线、鼻尖、下巴、后脑、耳朵与肩线，核实手臂是否从身体错误一侧露出。看不清时请求带前后过渡的 detail_frames，在 evidence.notes 写明帧号、ID 和不确定性，禁止凭跑动方向、球位或单个模糊轮廓猜头向或眼球视线。
 3. ball 是逐帧裁剪，括号标出当前投影。结合前后运动辨别真实球、拖影、球鞋、广告和白线。裁剪里找不到球时先看全景，必要时请求细图。只有确实离开原画范围才能标记 offscreen。被挡或模糊时用 unresolved 标注，利用接触位置、前后速度、合理的重力弧线和可能的落地反弹估算三维先验。估计值和实测球心分开。检查球相对身体、鞋和球门的前后关系，depth_to_ball_m 正值为球比骨盆靠近相机。切镜时保留断点。
 4. actors 按 ID 对比原图和球衣。用交叠前后的清晰帧确认分队、门将、裁判、场边人员和同人跟踪中断。只在身份清晰时链接。仅针对当前视频提交证据，禁止为某个动作设通用例外。
-裁剪框 [x,y,w,h] 内相对位置 (rx,ry) 转为原图像素 [x+w*rx,y+h*ry]。只提交本窗口的证据。明确需要重看时在 detail_frames 填少量目标帧。若已提供上轮证据，检查新渲染和原画，发现退步就更新或撤销。未变化的字段省略。只输出一个 JSON 对象，无变化返回 {}。禁止编造不可见关节点或当作观测的推断值。
+裁剪框 [x,y,w,h] 内相对位置 (rx,ry) 转为原图像素 [x+w*rx,y+h*ry]。只提交本窗口的证据。明确需要重看时在 detail_frames 填少量目标帧。若已提供上轮证据，检查新渲染和原画，发现退步就更新或撤销。未变化的字段省略。只输出一个 JSON 对象。未单独要求核查记录时，无变化返回 {}。禁止编造不可见关节点或当作观测的推断值。
 
 可用结构如下，数组里的 f、a、b 用整数帧号替换，范围含首尾，id、关节名称和说明用字符串。
 {
@@ -45,17 +46,33 @@ REVIEW_SYSTEM_PROMPT = (
   "links":[{"from":旧id,"to":新id,"frame_id":新轨迹开始帧}],
   "kits":{"球衣键":{"label":名称,"shirt_rgb":[r,g,b],"shorts_rgb":[r,g,b],"socks_rgb":[r,g,b],"stripe_style":"none","stripe_rgb":[r,g,b]}}
  },
- "pose_review":{"annotations":[{"id":id,"frame_id":f,"joints":{"leftAnkle":[u,v]},"note":动作依据}]},
+ "pose_review":{
+  "annotations":[{"id":id,"frame_id":f,"joints":{"leftAnkle":[u,v]},"note":动作依据}],
+  "head_orientations":[{"id":id,"keyframes":[[a,yaw_deg,elevation_deg,roll_deg],[b,yaw_deg,elevation_deg,roll_deg]],"note":头脸朝向的图像依据}],
+  "silhouette_bounds":[{"id":id,"frame_id":f,"joint":关节名称,"xyxy_px":[左,上,右,下],"note":轮廓或遮挡依据}]
+ },
  "flights":[{"contacts":[起球帧,接球帧],"image_landmarks":[[f,u,v]],"accepted_from_visual_review":[[a,b]],"rejected_from_visual_review":{"模糊帧号":原因},"notes":[依据]}]
 }
 球衣键限 home、away、gk、referee、gk_home、gk_away。仅确需改色时提交 kits，新增门将球衣必须给 shirt_rgb，颜色为 0 到 255 整数。条纹可用 none、vertical、chest_band、shoulders。仅可确认的可见球心可写入 image_centres。在本轮任意球心修正会替换该帧旧可见性判断。
 flights 仅适用于完整、无中间触碰和跳切、有起止触点的长传。跨窗使用相同的两个全片触点 all_contacts，可超出当前窗口。也可将端点写成 {"frame_id":f,"xyz":[x,y,z]} 来修正端点位置。仅标注本窗画面中的粗定位 image_landmarks 与已确认球可见的 accepted_from_visual_review，供运动差分实测，定位本身不算实测。rejected_from_visual_review 写明难以确认的帧及理由。真画外段保留 offscreen。
-同一键新证据替换旧值，姿势按关节更新。撤销时加顶层 remove 对象，各字段均为键列表。单帧项用帧号，contacts、annotations、links 用 [f,id]，links 的 id 为目标，assignments、occlusion_order 用 [a,b,id]，uncertain、height_guides、flights 用 [a,b]，staff 与 kits 用相应名称。球衣修改和撤销使用 previous.team.assignments 中的原始范围。单独撤销关节把它的像素值设为 null。"""
+head_orientations 是头脸的世界坐标朝向估计，单位为度。偏航 yaw 从场地 +X 转向 +Y 为正，范围 [-180,180]。仰角 elevation 向上为正，范围 [-90,90]。侧倾 roll 绕面朝方向按右手定则为正，范围 [-180,180]。参考 brief.pose_sequence 中同帧同 ID 的当前 yaw、elevation、roll 与相机的 screen_right_yaw。朝画面右侧的侧脸可从 screen_right_yaw 起估，朝左侧则相差 180 度，结合脸部可见程度和相邻帧确认朝向相机或背离相机。当前值只是模型估计，缺相机依据或头脸不可辨时不要编造角度。
+每条头向轨迹至少两个严格递增的关键帧，包含动作前后过渡。所有关键帧必须在本次 frame_ids 内，全段同一初始 ID 持续出现，不跨切镜、缺帧或换人。同一回复中同人轨迹不可重叠。后续回复或补图可用重叠片段更新同帧关键帧，其余关键帧保留。重做整段时先按 previous 中完整起止帧撤销，再提交修订。
+silhouette_bounds 为局部轮廓允许范围，原图像素左小于右、上小于下。能定位关节中心时优先用 annotations。局部模板偏移 local_offset_m 默认 [0,0,0]，只可原样选取 brief.silhouette_offsets 中对应关节提供的值。禁止猜测三维偏移或深度。behind_pelvis_m 默认 0，仅在原图明确显示肘或腕被躯干挡在远侧时可选预设 0.1 并在 note 写明依据，该值仅是拟合约束。
+同一键新证据替换旧值，姿势按关节更新。撤销时加顶层 remove 对象，各字段均为键列表。单帧项用帧号，contacts、annotations、links 用 [f,id]，links 的 id 为目标，assignments、occlusion_order、head_orientations 用 [a,b,id]，silhouette_bounds 用 [f,id,关节名] 撤销默认点、[f,id,关节名,local_offset_m] 撤销指定模板点，uncertain、height_guides、flights 用 [a,b]，staff 与 kits 用相应名称。球衣修改和撤销使用 previous.team.assignments 中的原始范围。单独撤销关节把它的像素值设为 null。"""
 )
 
 
 def _span(flight):
     return tuple(p["frame_id"] for p in flight["contacts"])
+
+
+def _head_key(track):
+    keys = track["keyframes"]
+    return keys[0][0], keys[-1][0], track["id"]
+
+
+def _bound_key(bound):
+    return bound["frame_id"], bound["id"], bound["joint"], tuple(bound.get("local_offset_m", [0, 0, 0]))
 
 
 def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
@@ -80,6 +97,17 @@ def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
         for f in previous.get("flights", []):
             if intersects(*_span(f)):
                 flights.append({**f, "image_landmarks": [x for x in f["image_landmarks"] if x[0] in ids]})
+        # Keep the full source key for undo even when only interior frames are in this detail pack.
+        pose = previous["pose_review"]
+        visible = {"annotations": [x for x in pose["annotations"] if x["frame_id"] in ids]}
+        if "silhouette_bounds" in pose:
+            visible["silhouette_bounds"] = [x for x in pose["silhouette_bounds"] if x["frame_id"] in ids]
+        if "head_orientations" in pose:
+            visible["head_orientations"] = [
+                x
+                for x in pose["head_orientations"]
+                if any(x["keyframes"][0][0] <= f <= x["keyframes"][-1][0] for f in ids)
+            ]
         content["previous"] = {
             "evidence": prior,
             "team": {
@@ -91,9 +119,7 @@ def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
                 "links": [x for x in team["links"] if x["frame_id"] in ids],
                 "kits": team.get("kits", {}),
             },
-            "pose_review": {
-                "annotations": [x for x in previous["pose_review"]["annotations"] if x["frame_id"] in ids]
-            },
+            "pose_review": visible,
             "flights": flights,
         }
     instruction = (
@@ -118,9 +144,12 @@ _KEYS = {
     "assignments": lambda x: (x["start"], x["end"], x["id"]),
     "links": lambda x: (x["frame_id"], x["to"]),
     "annotations": lambda x: (x["frame_id"], x["id"]),
+    "head_orientations": _head_key,
+    "silhouette_bounds": _bound_key,
     "flights": _span,
 }
-_EVIDENCE = set(_KEYS) - {"assignments", "links", "annotations", "flights"}
+_POSE = ("annotations", "head_orientations", "silhouette_bounds")
+_EVIDENCE = set(_KEYS) - {"assignments", "links", "flights", *_POSE}
 
 
 def _object(value, allowed, field):
@@ -150,7 +179,7 @@ def _numbers(row, n):
     return row
 
 
-def _decode(reply):
+def _decode(reply, *, extra_fields=()):
     def unique(items):
         data = dict(items)
         if len(data) != len(items):
@@ -161,7 +190,9 @@ def _decode(reply):
         reply = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", reply, flags=re.IGNORECASE)
         reply = json.loads(reply, object_pairs_hook=unique)
     return _object(
-        reply, ("detail_frames", "evidence", "team", "pose_review", "flights", "remove"), "review"
+        reply,
+        ("detail_frames", "evidence", "team", "pose_review", "flights", "remove", *extra_fields),
+        "review",
     )
 
 
@@ -182,9 +213,25 @@ class _Window:
     def __init__(self, pack, replay):
         self.frames = {f["frameId"]: f for f in replay["frames"]}
         self.local = set(pack["frame_ids"])
-        self.default_size = pack.get("brief", {}).get("source_size")
+        brief = pack.get("brief", {})
+        self.default_size = brief.get("source_size")
+        self.offsets = brief.get("silhouette_offsets", {})
+        self.cuts = set(brief.get("cuts", []))
+        self.shown = None
+        if "pose_sequence" in brief:
+            self.shown = {
+                (row["frame_id"], row["id"])
+                for key in ("pose_sequence", "poses")
+                for row in brief.get(key, [])
+            }
+            for f in brief.get("sampled_frames", []):
+                self.shown.update((f, p["id"]) for p in self.frames[f]["players"])
         self.seen = defaultdict(set)
         for fid, f in self.frames.items():
+            if f.get("cutBefore") or (
+                fid - 1 in self.frames and f.get("shotId") != self.frames[fid - 1].get("shotId")
+            ):
+                self.cuts.add(fid)
             for p in f["players"]:
                 self.seen[p["id"]].add(fid)
 
@@ -210,6 +257,96 @@ class _Window:
         if not size or not all(0 <= v < s for v, s in zip(_numbers(uv, 2), size)):
             raise ValueError(f"Check source pixel coordinates at {f}")
         return uv
+
+    def pose_actor(self, name, f, *, anchor=True):
+        """A present initial track may lack a detection box during a partial occlusion."""
+        if not isinstance(name, str) or f not in self.seen[name]:
+            raise ValueError(f"Actor {name!r} absent at {f}")
+        player = next(p for p in self.frames[f]["players"] if p["id"] == name)
+        source = player.get("sourceId", name)
+        if source is None or player.get("visible") is False:
+            raise ValueError(f"No source observation of {name} at {f}")
+        if anchor and self.shown is not None and (f, name) not in self.shown:
+            raise ValueError(f"No original-camera comparison for {name} at {f}. Request detail_frames")
+        box = player.get("box")
+        size = self.frames[f].get("imageSize") or self.default_size
+        if (
+            box
+            and size
+            and (max(box[0], 0) >= min(box[2], size[0]) or max(box[1], 0) >= min(box[3], size[1]))
+        ):
+            raise ValueError(f"Actor {name} outside source image at {f}")
+        return source
+
+    def heads(self, tracks, cuts, links):
+        """Validate continuous source tracks even for a sparse selection of detail images."""
+        boundaries = self.cuts.union(cuts)
+        used = set()
+        for track in tracks:
+            _object(track, ("id", "keyframes", "note", "units"), "head orientation")
+            _text(track.get("note", ""))
+            if "units" in track and track["units"] != [
+                "frame_id",
+                "world_yaw_deg",
+                "elevation_deg",
+                "roll_deg",
+            ]:
+                raise ValueError("Expected world head angles in degrees")
+            keys = _list(track.get("keyframes"))
+            if len(keys) < 2:
+                raise ValueError("Head orientation requires at least two keyframes")
+            last = None
+            for key in keys:
+                f, yaw, elevation, roll = _numbers(key, 4)
+                self.frame(f)
+                if last is not None and f <= last:
+                    raise ValueError("Head keyframes must be strictly increasing")
+                if abs(yaw) > 180 or abs(elevation) > 90 or abs(roll) > 180:
+                    raise ValueError("Check head yaw, elevation and roll ranges in degrees")
+                last = f
+            a, b = keys[0][0], keys[-1][0]
+            name = self.actor(track.get("id"), a)
+            if b - a >= len(self.frames):
+                raise ValueError("Missing source frames in head orientation")
+            if any(a < f <= b for f in boundaries):
+                raise ValueError("Head orientation cannot span a camera cut")
+            if any(x["to"] == name and a < x["frame_id"] <= b for x in links):
+                raise ValueError("Head orientation cannot span an identity change")
+            anchors = {row[0] for row in keys}
+            source = self.pose_actor(name, a)
+            for f in range(a, b + 1):
+                self.frame(f, global_id=True)
+                if self.pose_actor(name, f, anchor=f in anchors) != source:
+                    raise ValueError("Head orientation cannot span a source identity change")
+                if (f, name) in used:
+                    raise ValueError(f"Overlapping head orientations for {name} at {f}")
+                used.add((f, name))
+
+    def bound(self, row):
+        _object(
+            row,
+            ("id", "frame_id", "joint", "xyxy_px", "local_offset_m", "behind_pelvis_m", "note"),
+            "silhouette bound",
+        )
+        f = self.frame(row.get("frame_id"))
+        self.pose_actor(row.get("id"), f)
+        joint = row.get("joint")
+        if joint not in JOINTS:
+            raise ValueError(f"Unknown silhouette joint {joint!r}")
+        x0, y0, x1, y1 = _numbers(row.get("xyxy_px"), 4)
+        self.pixel(f, [x0, y0])
+        self.pixel(f, [x1, y1])
+        if x0 >= x1 or y0 >= y1:
+            raise ValueError("Silhouette bounds need positive width and height")
+        offset = _numbers(row.get("local_offset_m", [0, 0, 0]), 3)
+        if any(offset) and offset not in self.offsets.get(joint, []):
+            raise ValueError(
+                "Use only the template offsets supplied for this joint in brief.silhouette_offsets"
+            )
+        note = _text(row.get("note", ""))
+        depth = _numbers([row.get("behind_pelvis_m", 0)], 1)[0]
+        if depth and (depth != 0.1 or not joint.endswith(("Wrist", "Elbow")) or not note):
+            raise ValueError("Only documented far-side wrist or elbow occlusion may use the 0.1 m preset")
 
     def flight(self, row):
         spec = _object(
@@ -271,12 +408,8 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
     data = deepcopy(_decode(reply))
     ev = _object(data.get("evidence", {}), _EVIDENCE, "evidence")
     team = _object(data.get("team", {}), ("assignments", "links", "kits"), "team")
-    pose = _object(data.get("pose_review", {}), ("annotations",), "pose_review")
-    for x in list(ev.values()) + [
-        team.get("assignments", []),
-        team.get("links", []),
-        pose.get("annotations", []),
-    ]:
+    pose = _object(data.get("pose_review", {}), _POSE, "pose_review")
+    for x in (*ev.values(), team.get("assignments", []), team.get("links", []), *pose.values()):
         _list(x)
     for key in _FRAME_LISTS:
         for f in ev.get(key, []):
@@ -327,11 +460,14 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
     for x in pose.get("annotations", []):
         _object(x, ("frame_id", "id", "joints", "note"), "annotation")
         f = ctx.frame(x.get("frame_id"))
-        ctx.actor(x.get("id"), f)
+        ctx.pose_actor(x.get("id"), f)
         _text(x.get("note", ""))
         for name, uv in _object(x.get("joints"), JOINTS, "joints").items():
             if uv is not None:
                 ctx.pixel(f, uv)
+    ctx.heads(pose.get("head_orientations", []), ev.get("cuts", []), team.get("links", []))
+    for row in pose.get("silhouette_bounds", []):
+        ctx.bound(row)
     for key, keys in _object(data.get("remove", {}), (*_KEYS, "kits"), "remove").items():
         for item in _list(keys):
             if key in ("kits", "staff", "notes"):
@@ -339,8 +475,25 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
             elif key in ("annotations", "contacts", "links"):
                 f, name = _list(item, 2)
                 ctx.actor(name, ctx.frame(f))
-            elif key in ("assignments", "occlusion_order", "uncertain", "height_guides", "flights"):
-                n = 3 if key in ("assignments", "occlusion_order") else 2
+            elif key == "silhouette_bounds":
+                if len(_list(item)) not in (3, 4):
+                    raise ValueError("Expected [frame, id, joint, optional template offset]")
+                f, name, joint, *offset = item
+                ctx.actor(name, ctx.frame(f))
+                if joint not in JOINTS:
+                    raise ValueError(f"Unknown silhouette joint {joint!r}")
+                if offset:
+                    # Frozen bounds may reference templates no longer offered for new evidence.
+                    _numbers(offset[0], 3)
+            elif key in (
+                "assignments",
+                "occlusion_order",
+                "uncertain",
+                "height_guides",
+                "flights",
+                "head_orientations",
+            ):
+                n = 3 if key in ("assignments", "occlusion_order", "head_orientations") else 2
                 a, b, *name = _list(item, n)
                 if ctx.frame(a, global_id=True) > ctx.frame(b, global_id=True) or not any(
                     a <= t <= b for t in ctx.local
@@ -348,6 +501,11 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
                     raise ValueError("Removal outside window")
                 if name:
                     ctx.actor(*name, a, b)
+                if key == "head_orientations":
+                    if a == b:
+                        raise ValueError("Undo head orientation using its complete source span")
+                    ctx.actor(*name, a)
+                    ctx.actor(*name, b)
             else:
                 ctx.frame(item)
     data["detail_frames"] = sorted(
@@ -448,6 +606,23 @@ def _expand_kits(assignments, links, frames, cuts):
     return sorted(out, key=lambda x: (x["start"], x["id"]))
 
 
+def _update_head(tracks, patch):
+    """A later window may extend or bridge tracks. Only supplied anchors change."""
+    start, end, actor = _head_key(patch)
+    overlapping = [key for key in tracks if key[2] == actor and key[0] <= end and start <= key[1]]
+    if not overlapping:
+        return patch
+    combined = {}
+    anchors = {}
+    for key in overlapping:
+        # Keep the insertion order on idempotent updates so the runner sees no change.
+        old = tracks[key] if key[0] <= start and end <= key[1] else tracks.pop(key)
+        combined.update(old)
+        anchors.update((row[0], row) for row in old["keyframes"])
+    anchors.update((row[0], row) for row in patch["keyframes"])
+    return {**combined, **patch, "keyframes": [anchors[f] for f in sorted(anchors)]}
+
+
 def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = None) -> dict:
     """Merge validated patches in supplied order. Deletions precede additions in each patch."""
     prev = previous or {}
@@ -461,6 +636,8 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
     for patch in [original, *reviews]:
         for k, ids in patch.get("remove", {}).items():
             for key in ids:
+                if k == "silhouette_bounds":
+                    key = (*key[:3], tuple(key[3]) if len(key) == 4 else (0, 0, 0))
                 values[k].pop(tuple(key) if isinstance(key, list) else key, None)
         team = patch.get("team", {})
         for key, spec in team.get("kits", {}).items():
@@ -469,15 +646,19 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
             **patch.get("evidence", {}),
             "assignments": team.get("assignments", []),
             "links": team.get("links", []),
-            "annotations": patch.get("pose_review", {}).get("annotations", []),
+            **{k: patch.get("pose_review", {}).get(k, []) for k in _POSE},
             "flights": patch.get("flights", []),
         }.items():
             if k not in _KEYS:
                 continue
             for row in seq:
+                if k == "head_orientations" and patch is not original:
+                    row = _update_head(values[k], row)
                 key = _KEYS[k](row)
                 if k == "flights" and patch is not original:
                     row = _update_flight(values[k].get(key, {}), row, xyz_by_frame)
+                if k == "silhouette_bounds":
+                    row = {**values[k].get(key, {}), **row}
                 if k == "annotations":
                     old = values[k].pop(key, {})
                     joints = {**old.get("joints", {}), **row["joints"]}
@@ -494,11 +675,22 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
                 values[k][key] = deepcopy(row)
 
     def rows(k):
+        if k == "notes":
+            # Preserve narrative order in frozen reviews during a pose-only edit.
+            return list(values[k].values())
         return [values[k][key] for key in sorted(values[k])]
 
     ev = {**prev.get("evidence", {}), **{k: rows(k) for k in sorted(_EVIDENCE)}}
     links = rows("links")
     assignments = rows("assignments")
+    pose = {**original.get("pose_review", {}), "annotations": rows("annotations")}
+    for name in ("head_orientations", "silhouette_bounds"):
+        if values[name] or name in pose:
+            pose[name] = list(values[name].values())
+    if pose.get("head_orientations"):
+        # Cuts and identity links can arrive after the orientation evidence in another window.
+        ctx = _Window({"frame_ids": xyz_by_frame}, replay)
+        ctx.heads(pose["head_orientations"], ev["cuts"], links)
     team = {
         "links": links,
         "assignments": _expand_kits(assignments, links, replay["frames"], set(ev["cuts"])),
@@ -519,7 +711,7 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
         "evidence": ev,
         "team": team,
         "assignment_sources": assignments,
-        "pose_review": {"annotations": rows("annotations")},
+        "pose_review": pose,
         "flights": flights,
     }
     if prev.get("flight_result") and prev.get("flights", []) == flights:

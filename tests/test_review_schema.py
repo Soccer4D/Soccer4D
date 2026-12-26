@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 
 from soccer_recon.reconstruction.review_schema import (
+    REVIEW_SYSTEM_PROMPT,
+    _decode,
     load_review,
     merge_reviews,
     review_user_prompt,
@@ -230,6 +232,200 @@ def test_second_keeper_and_partial_palette(tmp_path, replay):
 def test_invalid_visual_response_is_rejected_before_merging(replay, reply):
     with pytest.raises(ValueError):
         validate_review(reply, window(101, 102, 103), replay)
+
+
+def head(*keys, actor="p2", **kwargs):
+    return {
+        "id": actor,
+        "keyframes": [list(row) for row in keys],
+        "note": "The profile turns toward screen right.",
+        **kwargs,
+    }
+
+
+def bound(**kwargs):
+    return {"id": "p1", "frame_id": 103, "joint": "rightWrist", "xyxy_px": [10, 20, 24, 29], **kwargs}
+
+
+def test_shared_pose_contract_and_optional_runner_fields(replay):
+    for key in ("head_orientations", "silhouette_bounds", "screen_right_yaw", "解剖左右", "遮挡"):
+        assert key in REVIEW_SYSTEM_PROMPT
+    extra = {"pose_checks": []}
+    assert _decode(json.dumps(extra), extra_fields=("pose_checks",)) == extra
+    with pytest.raises(ValueError, match="Unknown"):
+        validate_review(extra, window(), replay)
+    with pytest.raises(ValueError, match="Duplicate"):
+        _decode('{"pose_checks":[],"pose_checks":[]}', extra_fields=("pose_checks",))
+
+
+def test_head_tracks_merge_across_windows_and_undo_from_detail(tmp_path, replay):
+    def patch(pack, *tracks):
+        return validate_review({"pose_review": {"head_orientations": list(tracks)}}, pack, replay)
+
+    units = ["frame_id", "world_yaw_deg", "elevation_deg", "roll_deg"]
+    left = head([101, 170, 0, 0], [104, -170, 3, 10], units=units)
+    right = head([106, -155, -2, 0], [109, -148, -2, 0])
+    first = patch(window(101, 102, 103, 104), left)
+    last = patch(window(106, 107, 108, 109), right)
+    old = merge_reviews([first, last], replay)
+    # Only the first track intersects this sparse pack. Undo still needs its absolute ends.
+    prompt = review_user_prompt(window(103, 110), previous=old)
+    assert json.loads(prompt.split("\n", 1)[1])["previous"]["pose_review"]["head_orientations"] == [left]
+    detail = head([103, 179, 1, 2], [106, -160, 2, 0])
+    change = patch(window(103, 106), detail)
+    state = merge_reviews([change], replay, previous=old)
+    assert old["pose_review"]["head_orientations"] == [left, right]
+    (merged,) = state["pose_review"]["head_orientations"]
+    assert merged["units"] == units
+    assert merged["keyframes"] == [
+        [101, 170, 0, 0],
+        [103, 179, 1, 2],
+        [104, -170, 3, 10],
+        [106, -160, 2, 0],
+        [109, -148, -2, 0],
+    ]
+    assert state == merge_reviews([change], replay, previous=state)
+    assert (
+        write_review(state, tmp_path / "base", tmp_path / "out") == load_review(tmp_path / "out") == state
+    )
+    remove = {"remove": {"head_orientations": [[101, 109, "p2"]]}}
+    undo = validate_review(remove, window(104), replay)
+    assert merge_reviews([undo], replay, previous=state)["pose_review"]["head_orientations"] == []
+    with pytest.raises(ValueError, match="outside window"):
+        validate_review(remove, window(110), replay)
+
+
+@pytest.mark.parametrize(
+    "track",
+    [
+        head(),
+        head([101, 0, 0, 0]),
+        head([101, 0, 0, 0], [101, 0, 0, 0]),
+        head([103, 0, 0, 0], [101, 0, 0, 0]),
+        head([101.0, 0, 0, 0], [103, 0, 0, 0]),
+        head([101, 0, 0, 0], [104, 0, 0, 0]),
+        head([101, True, 0, 0], [103, 0, 0, 0]),
+        head([101, 181, 0, 0], [103, 0, 0, 0]),
+        head([101, 0, 91, 0], [103, 0, 0, 0]),
+        head([101, 0, 0, -181], [103, 0, 0, 0]),
+        head([101, 0, float("nan"), 0], [103, 0, 0, 0]),
+        head([101, 0, 0, 0], [103, 0, 0, 0], units=["radians"]),
+        head([101, 0, 0, 0], [103, 0, 0, 0], actor="p3"),
+        head([101, 0, 0, 0], [103, 0, 0, 0], weight=99),
+    ],
+)
+def test_invalid_head_keyframes(replay, track):
+    with pytest.raises(ValueError):
+        validate_review({"pose_review": {"head_orientations": [track]}}, window(101, 103), replay)
+
+
+def test_head_track_continuity_and_later_cut_or_identity_evidence(replay):
+    track = head([101, 0, 0, 0], [103, 30, 0, 0])
+    data = {"pose_review": {"head_orientations": [track]}}
+    update = validate_review(data, window(101, 103), replay)
+    for event in (
+        {"evidence": {"cuts": [102]}},
+        {"team": {"links": [{"from": "p1", "to": "p2", "frame_id": 102}]}},
+    ):
+        with pytest.raises(ValueError, match="cut|identity"):
+            validate_review({**data, **event}, window(), replay)
+        with pytest.raises(ValueError, match="cut|identity"):
+            merge_reviews([update, validate_review(event, window(102), replay)], replay)
+    for change in ({"visible": False}, {"id": "p3"}, {"sourceId": "p3"}, {"sourceId": None}):
+        edited = deepcopy(replay)
+        edited["frames"][1]["players"][1].update(change)
+        with pytest.raises(ValueError):
+            validate_review(data, window(101, 103), edited)
+    overlap = head([103, 30, 0, 0], [104, 60, 0, 0])
+    with pytest.raises(ValueError, match="Overlapping"):
+        validate_review({"pose_review": {"head_orientations": [track, overlap]}}, window(), replay)
+    replay["frames"][1]["cutBefore"] = True
+    with pytest.raises(ValueError, match="cut"):
+        validate_review(data, window(101, 103), replay)
+    del replay["frames"][1]
+    with pytest.raises(ValueError):
+        validate_review(data, window(101, 103), replay)
+
+
+def test_new_pose_anchors_require_visible_comparisons_when_sequences_enabled(replay):
+    pack = window(101, 102, 103)
+    pack["brief"]["pose_sequence"] = [
+        {"frame_id": 101, "id": "p1"},
+        {"frame_id": 103, "id": "p2"},
+    ]
+    track = head([101, 30, 0, 0], [103, 40, 0, 0], actor="p1")
+    for pose in (
+        {"annotations": [{"frame_id": 103, "id": "p1", "joints": {"head": [23, 11]}}]},
+        {"head_orientations": [track]},
+        {"silhouette_bounds": [bound()]},
+    ):
+        with pytest.raises(ValueError, match="comparison"):
+            validate_review({"pose_review": pose}, pack, replay)
+    pack["brief"]["sampled_frames"] = [103]
+    edits = {"pose_review": {"head_orientations": [track], "silhouette_bounds": [bound()]}}
+    assert validate_review(edits, pack, replay)["pose_review"] == edits["pose_review"]
+    replay["frames"][2]["players"][0]["box"] = [210, 40, 230, 90]
+    with pytest.raises(ValueError, match="outside source"):
+        validate_review(edits, pack, replay)
+    replay["frames"][2]["players"][0]["box"] = None
+    replay["frames"][2]["shotId"] = "next"
+    with pytest.raises(ValueError, match="cut"):
+        validate_review(edits, pack, replay)
+
+
+def test_silhouette_template_points_are_distinct_and_frozen_depth_survives(replay):
+    pack = window(103)
+    offset = [-0.14, -0.03, 0]
+    pack["brief"]["silhouette_offsets"] = {"rightWrist": [offset]}
+    wrist = bound(behind_pelvis_m=0.1, note="The torso hides the far wrist.")
+    hand = bound(local_offset_m=offset)
+    patch = validate_review({"pose_review": {"silhouette_bounds": [wrist, hand]}}, pack, replay)
+    assert validate_review(patch, pack, replay) == patch
+    state = merge_reviews([patch], replay)
+    # A trusted legacy fit can retain a non-preset depth without permitting it in model replies.
+    state["pose_review"]["silhouette_bounds"][0]["behind_pelvis_m"] = 0.23
+    state["pose_review"]["metadata"] = {"version": 3}
+    state["evidence"]["notes"] = ["second", "first"]
+    assert state == merge_reviews([], replay, previous=state)
+    outside = json.loads(review_user_prompt(window(102), previous=state).split("\n", 1)[1])
+    assert outside["previous"]["pose_review"]["silhouette_bounds"] == []
+    changes = {"pose_review": {"silhouette_bounds": [bound(xyxy_px=[11, 20, 24, 29])]}}
+    new = merge_reviews([validate_review(changes, pack, replay)], replay, previous=state)
+    assert new["pose_review"]["metadata"] == {"version": 3}
+    a, b = new["pose_review"]["silhouette_bounds"]
+    assert a["behind_pelvis_m"] == 0.23 and a["xyxy_px"][0] == 11
+    assert b == hand
+    for key, expected in (([103, "p1", "rightWrist"], [hand]), ([103, "p1", "rightWrist", offset], [a])):
+        undo = validate_review({"remove": {"silhouette_bounds": [key]}}, pack, replay)
+        cleared = merge_reviews([undo], replay, previous=new)
+        assert cleared["pose_review"]["silhouette_bounds"] == expected
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        bound(id="p3"),
+        bound(frame_id=102),
+        bound(joint="rightFinger"),
+        bound(xyxy_px=[2, 3, 2, 4]),
+        bound(xyxy_px=[2, 3, 6, 2]),
+        bound(xyxy_px=[2, 3, 100, 120]),
+        bound(xyxy_px=[-1, 3, 4, 5]),
+        bound(xyxy_px=[2, 3, float("inf"), 29]),
+        bound(local_offset_m=[0.1, 0, 0]),
+        bound(local_offset_m=[0, 0]),
+        bound(behind_pelvis_m=-0.1),
+        bound(behind_pelvis_m=0.1, note="  "),
+        bound(behind_pelvis_m=0.23, note="Occluded"),
+        bound(behind_pelvis_m=0.1, note="Occluded", joint="head"),
+        bound(weight=80),
+    ],
+)
+def test_invalid_silhouette_bound(replay, bad):
+    pack = window(103)
+    pack["brief"]["silhouette_offsets"] = {"leftWrist": [[0.1, 0, 0]]}
+    with pytest.raises(ValueError):
+        validate_review({"pose_review": {"silhouette_bounds": [bad]}}, pack, replay)
 
 
 def test_cross_window_flight_uses_only_inspected_pixels_and_respects_cuts(replay):

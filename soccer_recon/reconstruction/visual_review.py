@@ -18,7 +18,7 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, RotationSpline
 
 from .player_pose_engine import load_canonical_smplx_rig
 from .pose2d_ik import _so3_exp_torch
@@ -243,13 +243,100 @@ def projection(j, pm, center, intr, k):
     return uv + k[:, None, None] * r2 * d
 
 
+def _silhouette_limits(rows, lookup, device):
+    """Compile optional image bounds separately from measured joint landmarks."""
+    index, offsets, boxes, depth = [], [], [], []
+    for row in rows:
+        index.append((lookup[row["frame_id"], row["id"]], JOINTS.index(row["joint"])))
+        offsets.append(row.get("local_offset_m", [0, 0, 0]))
+        boxes.append(row["xyxy_px"])
+        depth.append(row.get("behind_pelvis_m", 0))
+    offsets = np.asarray(offsets, dtype=np.float32)
+    boxes = np.asarray(boxes, dtype=np.float32)
+    if offsets.shape != (len(rows), 3) or not np.isfinite(offsets).all():
+        raise ValueError("Expected finite joint-local offsets in metres")
+    if (
+        boxes.shape != (len(rows), 4)
+        or not np.isfinite(boxes).all()
+        or (boxes[:, 2:] <= boxes[:, :2]).any()
+    ):
+        raise ValueError("Expected finite silhouette bounds [left, top, right, bottom]")
+    depth = np.asarray(depth, dtype=np.float32)
+    if depth.shape != (len(rows),) or not np.isfinite(depth).all() or (depth < 0).any():
+        raise ValueError("Expected non-negative clearance behind the pelvis")
+    i, j = torch.as_tensor(index, device=device, dtype=torch.long).T
+    return i, j, *(torch.as_tensor(x, device=device) for x in (offsets, boxes, depth))
+
+
+def _silhouette_loss(xyz, rotations, cameras, limits):
+    """Use image intervals and optional far-side clearance for occluded limbs."""
+    i, j, offsets, bounds, depth = limits
+    points = xyz[i, j] + (rotations[i, j] @ offsets[..., None]).squeeze(-1)
+    uv = projection(points[:, None], *(c[i] for c in cameras))[:, 0]
+    excess = (bounds[:, :2] - uv).relu() + (uv - bounds[:, 2:]).relu()
+    root = xyz[i, 0]
+    ray = F.normalize(root - cameras[1][i], dim=-1)
+    behind = ((points - root) * ray).sum(-1)
+    overlap = (depth - behind).relu() * (depth > 0)
+    return (excess / 1.5).square().sum() + (overlap / 0.025).square().sum()
+
+
+def apply_head_orientations(rotations, xyz, lookup, cuts, tracks):
+    """Apply reviewed head directions after fitting positions. All rotations are world-space.
+
+    Keyframes specify [source frame, yaw, elevation, roll] in degrees. A neutral
+    face looks along world +X with +Z up. Share twist with the neck about the
+    existing neck-to-head axis, so even the head joint stays in place.
+    """
+    neck, head = JOINTS.index("neck"), JOINTS.index("head")
+    basis = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]])
+    used = set()
+    for track in tracks:
+        name = track["id"]
+        keys = np.asarray(track["keyframes"], dtype=float)
+        if (
+            keys.ndim != 2 or keys.shape[1] != 4 or len(keys) < 2
+            or not np.isfinite(keys).all() or (keys[:, 0] % 1).any()
+            or (np.diff(keys[:, 0]) <= 0).any() or (np.abs(keys[:, 2]) > 90).any()
+        ):
+            raise ValueError("Expected increasing head keyframes [frame, yaw, elevation, roll]")
+        frames = keys[:, 0].astype(int)
+        start, end = int(frames[0]), int(frames[-1])
+        if any(start < cut <= end for cut in cuts):
+            raise ValueError("Head orientation track spans a cut")
+        if end - start >= len(lookup):
+            raise ValueError("Missing head orientation observations")
+        ids = np.arange(start, end + 1)
+        rows = [lookup.get((t, name)) for t in ids]
+        if None in rows or used.intersection(rows):
+            raise ValueError("Missing or overlapping head orientation observations")
+        used.update(rows)
+        target = Rotation.from_euler("ZYX", keys[:, 1:] * [1, -1, 1], degrees=True)
+        desired = RotationSpline(frames, target)(ids).as_matrix() @ basis
+        axis = xyz[rows, head].astype(float) - xyz[rows, neck]
+        length = np.linalg.norm(axis, axis=1, keepdims=True)
+        if not (length > 1e-6).all():
+            raise ValueError("Degenerate neck-to-head axis")
+        axis /= length
+        change = Rotation.from_matrix(desired @ rotations[rows, head].swapaxes(1, 2))
+        quat = change.as_quat()
+        # Project the change onto the bone axis and apply half the shortest twist.
+        quat[quat[:, 3] < 0] *= -1
+        half_twist = np.arctan2((quat[:, :3] * axis).sum(1), quat[:, 3])
+        turn = Rotation.from_rotvec(half_twist[:, None] * axis).as_matrix()
+        rotations[rows, neck] = turn @ rotations[rows, neck]
+        rotations[rows, head] = desired
+
+
 def fit(base, folder, device, steps):
     a = dict(np.load(folder / "work/measurements.npz"))
     data = read(base / "web/data.json")
     frames = data["frames"]
     rev = read(folder / "evidence.json")
     plan = read(base / "vlm_plan.json")
-    ann = read(folder / "pose_review/review.json")["annotations"]
+    pose_review = read(folder / "pose_review/review.json")
+    ann = pose_review["annotations"]
+    bounds = pose_review.get("silhouette_bounds", [])
     if steps < 1:
         raise ValueError("At least one fitting step is required")
     flight = read(folder / "flight/review.json") if (folder / "flight/review.json").exists() else {}
@@ -259,6 +346,7 @@ def fit(base, folder, device, steps):
     ix = a["ix"]
     names = a["names"]
     lookup = {(t, name): i for i, (t, name) in enumerate(zip(times[ix], names))}
+    limits = _silhouette_limits(bounds, lookup, device) if bounds else None
     fps = data["meta"]["fps"]
 
     def t(x):
@@ -508,6 +596,8 @@ def fit(base, folder, device, steps):
             * (valid[:, None] * trust * bw)[:, :, None]
         ).sum()
         skin = outline(pr, it % 2 == 0)
+        if limits is not None:
+            skin = skin + _silhouette_loss(j, g, player_cam, limits)
         rot = ((local - native).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 4)).sum()
         rot += (
             (local - prev_local).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 2.8)
@@ -600,10 +690,15 @@ def fit(base, folder, device, steps):
                 },
             }
         write(folder / "qa/pose_fit.json", report, True)
+        rotations = g.cpu().numpy()
+        positions = j.cpu().numpy()
+        apply_head_orientations(
+            rotations, positions, lookup, cuts, pose_review.get("head_orientations", [])
+        )
         np.savez(
             folder / "work/solution.npz",
-            R=g.cpu().numpy(),
-            xyz=j.cpu().numpy(),
+            R=rotations,
+            xyz=positions,
             uv=pr.cpu().numpy(),
             prev_uv=oldpr.cpu().numpy(),
             ball=ball.cpu().numpy(),
@@ -924,6 +1019,20 @@ def export(
             "frames": motion,
         },
     )
+    audit_file = folder / "qa/pose_audit.json"
+    audit = read(audit_file) if audit_file.is_file() and not fast else None
+    if audit:
+        meta["poseAudit"] = audit["status"]
+        missing = set(audit["missing_frames"]) | {t for t, _ in audit["missing_targets"]}
+        for frame in frames:
+            t = frame["frameId"]
+            rows = [r for r in audit["checks"] if r["start"] <= t <= r["end"]]
+            if audit["status"] == "not_reviewed":
+                frame["reviewNote"] += "球员动作尚未验收。"
+            elif t in missing or any("fix" in r.values() for r in rows):
+                frame["reviewNote"] += "本段有球员动作仍待复核。"
+            elif any("uncertain" in r.values() for r in rows):
+                frame["reviewNote"] += "原片不足以确认本段部分球员的姿态或遮挡关系。"
     write(web / "data.json", data)
     summary = {
         "n_frames": len(frames),
@@ -941,6 +1050,9 @@ def export(
         "reviewed_flight": flight.get("statistics"),
         "fitting": read(folder / "qa/pose_fit.json"),
     }
+    if audit:
+        summary["pose_audit"] = {k: v for k, v in audit.items() if k != "checks"}
+        shutil.copyfile(audit_file, web / "qa/pose_audit.json")
     for d in [folder, web]:
         write(d / "reconstruct_summary.json", summary, True)
     for fn in ["qa/pose_fit.json", "flight/qa_flight.jpg", "team/review.json", "evidence.json"]:

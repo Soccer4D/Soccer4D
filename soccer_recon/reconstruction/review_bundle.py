@@ -157,6 +157,8 @@ def freeze_review(base: Path, reviewed: Path, destination: Path, *, portable: bo
         "review_state.json",
         "review_requests/config.json",
         "review_requests/round_*/done.json",
+        "review_requests/round_*/audit.json",
+        "qa/pose_audit.json",
         "review_requests/round_*/**/window_*/reply.json",
         "review_requests/round_*/**/window_*/system.txt",
         "review_requests/round_*/**/window_*/prompt.txt",
