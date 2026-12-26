@@ -69,7 +69,7 @@ python -m playwright install chromium
 先创建目录，再按上表放入文件。
 
 ```bash
-mkdir -p weights/pnlcalib assets/smplx assets/appearance
+mkdir -p weights assets/appearance
 ```
 
 **其余资源从官方渠道获取。** 下方命令可直接下载两份单机位标定权重和建议使用的平均参数。SMPL-X 人体模型需要单独登录官网下载。
@@ -81,6 +81,7 @@ mkdir -p weights/pnlcalib assets/smplx assets/appearance
 | [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [平均姿态与体形参数](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz)（建议下载） | `assets/smpl_mean_params.npz` |
 
 ```bash
+mkdir -p weights/pnlcalib assets/smplx
 PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
 curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
 curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines

@@ -69,7 +69,7 @@ python -m playwright install chromium
 Create the folders below, then place the three files at the paths above.
 
 ```bash
-mkdir -p weights/pnlcalib assets/smplx assets/appearance
+mkdir -p weights assets/appearance
 ```
 
 **Get the remaining files from their original providers.** The commands below download the two single-view calibration models and the recommended mean parameters. The SMPL-X body model requires a separate login.
@@ -81,6 +81,7 @@ mkdir -p weights/pnlcalib assets/smplx assets/appearance
 | [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [Mean pose and shape](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz) (recommended) | `assets/smpl_mean_params.npz` |
 
 ```bash
+mkdir -p weights/pnlcalib assets/smplx
 PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
 curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
 curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines
