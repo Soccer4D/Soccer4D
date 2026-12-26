@@ -224,28 +224,49 @@ Stage 1 trains the 4-class detector and 3D SMPL-X mesh head on three public data
 
 **How 3D ball positions are annotated (Dual-View Broadcast).** Each match pairs the main broadcast feed with a synchronized wide tactical camera (7 matches; 5 / 1 / 1 train / val / test split giving 45,461 / 8,274 / 3,708 valid 25-frame 3D ball windows). Both views are calibrated onto the same pitch coordinate system with [PnLCalib](https://github.com/mguti97/PnLCalib), the 2D ball center is detected in both views using the SoccerNet-v3D detector, and the paired calibrated viewing rays are triangulated (following [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D)) to recover metric 3D ball coordinates and heights automatically.
 
-For transfer learning, download the COCO-pretrained `yolo11x.pt` backbone to `weights/yolo11x.pt`:
+**Pretrained backbone & teacher models (for training).** `YOLO11x` and the `SoccerNet-v3D` ball detectors are standard Ultralytics checkpoints (`ultralytics` is already installed via `pip`, so only the `.pt` files are needed). `SoccerMaster` is not distributed as a `pip` package, so its repository must be cloned alongside its checkpoint so the pipeline can import its model definition.
+
+| Model | Purpose | What to prepare | Local path |
+| --- | --- | --- | --- |
+| [YOLO11x](https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt) | Backbone transfer learning (& optional referee gating) | `.pt` weights only | `weights/yolo11x.pt` |
+| [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) | 2D ball pseudo-labels (broadcast & ISSIA) | `.pt` weights only | `weights/yolo-sn-ball-opt.pt`, `weights/yolo-issia-ball-opt.pt` |
+| [SoccerMaster](https://github.com/haolinyang-hlyang/SoccerMaster) | Person role pseudo-labels (`player` / `goalkeeper` / `referee`) | Clone repo + download [HF checkpoint](https://huggingface.co/xleprime/SoccerMaster) (SigLIP2 config is auto-generated) | Code: `third_party/SoccerMaster` (or `SOCCER4D_SOCCERMASTER_ROOT`); weights: `weights/soccermaster/` |
 
 ```bash
+# Download the three YOLO checkpoints
 mkdir -p weights
 curl -fL https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt -o weights/yolo11x.pt
-```
+SN3D=https://github.com/mguti97/SoccerNet-v3D/releases/download/v1.0.0
+curl -fL "$SN3D/yolo-sn-ball-opt.pt" -o weights/yolo-sn-ball-opt.pt
+curl -fL "$SN3D/yolo-issia-ball-opt.pt" -o weights/yolo-issia-ball-opt.pt
 
-> To harmonize partial 4-class labels across datasets (YOLO11x on-pitch person boxes aligned with WorldPose SMPL-X, SoccerNet-v3D 2D ball detections, and SoccerMaster role labels), `prepare_index` expects derived pseudo-labels under `outputs/pseudo_labels/` and projected WorldPose boxes at `outputs/player_detection_eval/worldpose_gt_boxes_all.json`. See [docs/DATASETS.md](docs/DATASETS.md) for the exact layout.
+# Clone SoccerMaster code (and place weights from https://huggingface.co/xleprime/SoccerMaster under weights/soccermaster/)
+git clone --depth 1 https://github.com/haolinyang-hlyang/SoccerMaster.git third_party/SoccerMaster
+```
 
 ### 2. Train the model
 
-Build the unified index across the three public datasets, then train the joint 4-class detector and 3D SMPL-X mesh head. Batches from `issia_soccer` and `soccernet_v3` update only the detector, while `worldpose` batches jointly update the detector and 3D mesh head.
+First run the reproducible pseudo-label pipeline (`soccer_recon.perception.pseudo_label_pipeline`) to project WorldPose SMPL-X boxes, verify ISSIA camera alignment, and generate harmonized 4-class labels across all three public datasets. Then build the unified index and train the joint detector + 3D SMPL-X mesh head. Batches from `issia_soccer` and `soccernet_v3` update only the detector, while `worldpose` batches jointly update the detector and 3D mesh head.
 
 ```bash
-# 1) Prepare the unified train/val/test index
+# 1) Generate harmonized pseudo-labels & WorldPose 3D->2D GT boxes
+python -m soccer_recon.perception.pseudo_label_pipeline.precompute_worldpose_gt \
+  --worldpose-root data/worldpose/data/worldpose_full_20261013
+python -m soccer_recon.perception.pseudo_label_pipeline.verify_issia_alignment \
+  --issia-root data/issia_soccer
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels \
+  --mode public --num-gpus 8
+# Optional: audit outputs (manifest.json) and build visual inspection samples
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --mode summarize
+
+# 2) Prepare the unified train/val/test index
 python -m soccer_recon.perception.data.prepare_index \
   --out-dir outputs/data_index \
   --issia-root data/issia_soccer \
   --soccernet-root data/soccernet_v3 \
   --worldpose-root data/worldpose/data/worldpose_full_20261013
 
-# 2) Train detector + 3D SMPL-X mesh head (single GPU)
+# 3) Train Stage 1 detector + 3D SMPL-X mesh head (single GPU)
 python -m soccer_recon.perception.train \
   --index-dir outputs/data_index \
   --pretrained-yolo11x weights/yolo11x.pt \
@@ -257,6 +278,8 @@ torchrun --nproc_per_node=8 -m soccer_recon.perception.train \
   --pretrained-yolo11x weights/yolo11x.pt \
   --run-dir outputs/soccer_yolo/exp1
 ```
+
+See [docs/DATASETS.md](docs/DATASETS.md) for per-dataset modes (`public-issia`, `public-snv3`, `public-wp`, `verify`), visual inspection (`build_viz_webapp`), and environment variable overrides.
 
 <details>
 <summary>Train the ball-height head (ISSIA-Soccer) and export a unified checkpoint</summary>

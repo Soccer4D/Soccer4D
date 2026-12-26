@@ -217,28 +217,49 @@ Soccer4D 统一感知模型（`weights/soccer_yolo_unified.pt`，基于 YOLO11x-
 
 **三维足球位置标注方法（Dual-View Broadcast）。** 该数据集将每场比赛的主转播画面与同步宽视角全景战术画面配对（共 7 场比赛，按 5 / 1 / 1 划分训练/验证/测试集，得到 45,461 / 8,274 / 3,708 个有效 25 帧三维球窗口）。先用 [PnLCalib](https://github.com/mguti97/PnLCalib) 将两路同步视角标定到同一球场坐标系，再用 SoccerNet-v3D 检测器分别定位两路画面中的二维球心，最后参考 [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D) 对两条标定后的视线进行**双视角三角化**，从而自动获得公制三维球坐标与球高标注。
 
-迁移学习初始化请下载 COCO 预训练权重 `yolo11x.pt` 并放到 `weights/yolo11x.pt`：
+**预训练骨干与教师模型（训练前准备）。** `YOLO11x` 与 `SoccerNet-v3D` 球检测器都是标准 Ultralytics 权重（环境已通过 `pip` 安装 `ultralytics`，只需下载 `.pt` 文件）；`SoccerMaster` 未发布为 `pip` 包，因此除权重外还需克隆其源码仓库供脚本导入模型定义。
+
+| 模型 | 用途 | 需要准备 | 放置路径 |
+| --- | --- | --- | --- |
+| [YOLO11x](https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt) | 骨干迁移学习（及可选裁判过滤） | 仅下载 `.pt` 权重 | `weights/yolo11x.pt` |
+| [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) | 二维足球伪标签（转播 & ISSIA） | 仅下载 `.pt` 权重 | `weights/yolo-sn-ball-opt.pt`、`weights/yolo-issia-ball-opt.pt` |
+| [SoccerMaster](https://github.com/haolinyang-hlyang/SoccerMaster) | 人员角色伪标签（球员/门将/裁判） | 克隆源码仓库 + 下载 [Hugging Face 权重](https://huggingface.co/xleprime/SoccerMaster)（无需另下 SigLIP2） | 源码：`third_party/SoccerMaster`（或 `SOCCER4D_SOCCERMASTER_ROOT`）；权重：`weights/soccermaster/` |
 
 ```bash
+# 下载三个 YOLO 权重
 mkdir -p weights
 curl -fL https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt -o weights/yolo11x.pt
-```
+SN3D=https://github.com/mguti97/SoccerNet-v3D/releases/download/v1.0.0
+curl -fL "$SN3D/yolo-sn-ball-opt.pt" -o weights/yolo-sn-ball-opt.pt
+curl -fL "$SN3D/yolo-issia-ball-opt.pt" -o weights/yolo-issia-ball-opt.pt
 
-> 为统一各数据集的四类二维标注（YOLO11x 场上人体检测并与 WorldPose SMPL-X 框对齐、SoccerNet-v3D 二维球检测以及 SoccerMaster 角色分类），`prepare_index` 需要派生伪标签（`outputs/pseudo_labels/`）与 WorldPose 投影人体框（`outputs/player_detection_eval/worldpose_gt_boxes_all.json`），目录规范见 [docs/DATASETS.md](docs/DATASETS.md)。
+# 克隆 SoccerMaster 源码（权重请从 https://huggingface.co/xleprime/SoccerMaster 下载到 weights/soccermaster/）
+git clone --depth 1 https://github.com/haolinyang-hlyang/SoccerMaster.git third_party/SoccerMaster
+```
 
 ### 2. 模型训练
 
-先构建三个公开数据集的统一索引，再联合训练四类检测头与三维 SMPL-X 网格头。训练时 `issia_soccer` 与 `soccernet_v3` 批次仅更新检测分支，`worldpose` 批次联合更新检测分支与三维网格头。
+先运行可复现的伪标签生成流水线（`soccer_recon.perception.pseudo_label_pipeline`），完成 WorldPose 的 SMPL-X 3D→2D 人体框投影、ISSIA 机位对齐校验以及三个公开数据集的统一四类标签对齐；再构建联合索引并训练检测头与三维 SMPL-X 网格头。训练时 `issia_soccer` 与 `soccernet_v3` 批次仅更新检测分支，`worldpose` 批次联合更新检测分支与三维网格头。
 
 ```bash
-# 1) 构建三个公开数据集的统一 train/val/test 索引
+# 1) 生成 WorldPose 投影框、ISSIA 机位对齐文件与统一四类伪标签
+python -m soccer_recon.perception.pseudo_label_pipeline.precompute_worldpose_gt \
+  --worldpose-root data/worldpose/data/worldpose_full_20261013
+python -m soccer_recon.perception.pseudo_label_pipeline.verify_issia_alignment \
+  --issia-root data/issia_soccer
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels \
+  --mode public --num-gpus 8
+# 可选：汇总校验并生成 manifest.json
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --mode summarize
+
+# 2) 构建三个公开数据集的统一 train/val/test 索引
 python -m soccer_recon.perception.data.prepare_index \
   --out-dir outputs/data_index \
   --issia-root data/issia_soccer \
   --soccernet-root data/soccernet_v3 \
   --worldpose-root data/worldpose/data/worldpose_full_20261013
 
-# 2) 单卡训练检测头 + 三维 SMPL-X 网格头
+# 3) 单卡训练第一阶段检测头 + 三维 SMPL-X 网格头
 python -m soccer_recon.perception.train \
   --index-dir outputs/data_index \
   --pretrained-yolo11x weights/yolo11x.pt \
@@ -250,6 +271,8 @@ torchrun --nproc_per_node=8 -m soccer_recon.perception.train \
   --pretrained-yolo11x weights/yolo11x.pt \
   --run-dir outputs/soccer_yolo/exp1
 ```
+
+分数据集运行模式（`public-issia`、`public-snv3`、`public-wp`、`verify`）、伪标签可视化抽检（`build_viz_webapp`）及环境变量覆盖说明见 [docs/DATASETS.md](docs/DATASETS.md)。
 
 <details>
 <summary>在 ISSIA-Soccer 上训练球高头并导出统一推理权重</summary>

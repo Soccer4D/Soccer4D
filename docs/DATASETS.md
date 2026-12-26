@@ -14,16 +14,48 @@ Obtain the datasets and annotations from their providers and keep them outside G
 
 WorldPose requires a data request and a separate agreement for the footage. Follow SoccerNet’s access instructions for protected content. Download the original ISSIA-Soccer videos and ViPER annotations from the [ISSIA-CNR download page](https://pspagnolo.jimdofree.com/download/).
 
-The earlier nested ISSIA and SoccerNet layouts are also recognized. Set `SOCCER4D_WORLDPOSE_ROOT` to use the same custom WorldPose directory for indexing, training, evaluation and the perception test. Root flags on the indexing command override its defaults.
+The earlier nested ISSIA and SoccerNet layouts are also recognized. Set `SOCCER4D_WORLDPOSE_ROOT` to use the same custom WorldPose directory for pseudo-labeling, indexing, training, evaluation and the perception test. Root flags on each command override its defaults.
 
-The project does not distribute the following derived inputs. Downloading the three datasets alone is insufficient to reproduce training.
+## Pseudo-label generation (`pseudo_label_pipeline`)
 
-- Store role and ball pseudo-labels under `outputs/pseudo_labels/` or set `--pseudo-root`. The indexer expects `issia_soccer/cam1.jsonl.gz` through `cam6.jsonl.gz`, `soccernet_v3/{train,valid,test}.jsonl.gz` and `worldpose/{training,validation,test}/<clip>.jsonl.gz`.
-- Projected person boxes at `outputs/player_detection_eval/worldpose_gt_boxes_all.json` (override with `--worldpose-gt-all-json`).
+The project does not redistribute derived pseudo-labels, but provides the complete multi-GPU pipeline under [`soccer_recon/perception/pseudo_label_pipeline/`](../soccer_recon/perception/pseudo_label_pipeline/) to reproduce all inputs consumed by `prepare_index`:
+
+- **Teacher models and repositories:**
+  - **Ultralytics YOLO checkpoints (`.pt` only; `ultralytics` is installed via `pip`):**
+    - [SoccerNet-v3D v1.0.0](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) ball detectors: `weights/yolo-sn-ball-opt.pt` and `weights/yolo-issia-ball-opt.pt`.
+    - COCO-pretrained [YOLO11x](https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt): `weights/yolo11x.pt` (used for transfer learning and optional `--mode self` Scheme-A referee gating).
+  - **SoccerMaster (repo + weights; not packaged on PyPI):**
+    - Clone [SoccerMaster](https://github.com/haolinyang-hlyang/SoccerMaster) to `third_party/SoccerMaster` (or set `SOCCER4D_SOCCERMASTER_ROOT` / `--soccermaster-repo`) so the pipeline can import `MultiTaskingModel` and `configs/pretrain.yaml`.
+    - Place the checkpoint from [xleprime/SoccerMaster](https://huggingface.co/xleprime/SoccerMaster) under `weights/soccermaster/` (or `SOCCER4D_SOCCERMASTER_CKPT_DIR` / `--soccermaster-ckpt-dir`). If `weights/siglip2-large-patch16-512` is absent, a config-only SigLIP2 directory is generated automatically.
+
+```bash
+# 1. Project WorldPose SMPL-X 3D annotations to 2D GT boxes
+#    -> outputs/player_detection_eval/worldpose_gt_boxes_all.json
+python -m soccer_recon.perception.pseudo_label_pipeline.precompute_worldpose_gt
+
+# 2. Verify ISSIA-Soccer horizontal flip and video-to-XGTF frame offsets
+#    -> outputs/player_detection_eval/issia_alignment.json
+python -m soccer_recon.perception.pseudo_label_pipeline.verify_issia_alignment
+
+# 3. Generate harmonized pseudo-labels under outputs/pseudo_labels/
+#    (issia_soccer/cam1..6.jsonl.gz, soccernet_v3/{train,valid,test}.jsonl.gz,
+#     worldpose/{training,validation,test}/<clip>.jsonl.gz)
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --mode verify
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --mode public --num-gpus 8
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --mode summarize
+
+# Optional: build a random visual inspection bundle under outputs/pseudo_labels_viz/
+python -m soccer_recon.perception.pseudo_label_pipeline.build_viz_webapp
+```
+
+To run one public dataset at a time, use `--mode public-issia`, `--mode public-snv3`, or `--mode public-wp`. Use `--mode self` only if you have a prepared local dataset under `data/self/segments/`.
+
+## Indexing and Stage 1 training
 
 Inspect available options before preparing the index or starting a training run.
 
 ```bash
+python -m soccer_recon.perception.pseudo_label_pipeline.run_pseudo_labels --help
 python -m soccer_recon.perception.data.prepare_index --help
 python -m soccer_recon.perception.train --help
 python -m soccer_recon.perception.ball_height_cache --help
