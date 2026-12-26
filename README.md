@@ -58,7 +58,7 @@ python -m playwright install chromium
 
 ### 2. Download the reconstruction assets
 
-**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). You need the three files below for a new clip. If you only want to explore a match, [open the four replays](https://soccer4d.github.io/#interactive-examples) or [run them locally](#run-the-demos-locally) without any model downloads.
+**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). You need the three files below for a new clip.
 
 | Soccer4D file | Save under the repository root |
 | --- | --- |

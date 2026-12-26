@@ -58,7 +58,7 @@ python -m playwright install chromium
 
 ### 2. 下载重建资源
 
-**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。重建新视频需要下表中的三个文件。只想体验效果，可以[直接看四段演示](https://soccer4d.github.io/#interactive-examples)或[在本地运行](#在本地运行演示)，无需下载模型。
+**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。重建新视频需要下表中的三个文件。
 
 | Soccer4D 文件 | 放置路径（相对仓库根目录） |
 | --- | --- |
