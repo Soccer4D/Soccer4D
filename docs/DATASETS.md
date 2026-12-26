@@ -17,7 +17,7 @@ WorldPose requires a data request and a separate agreement for the footage. Foll
 
 The earlier nested ISSIA and SoccerNet layouts are also recognized. Set `SOCCER4D_WORLDPOSE_ROOT` to use the same custom WorldPose directory for indexing, training, evaluation and the perception test. Root flags on the indexing command override its defaults.
 
-The training indexer also needs role and ball pseudo-labels under `outputs/pseudo_labels/` and projected person boxes at `outputs/player_detection_eval/worldpose_gt_boxes_all.json`. Set `--pseudo-root` or `--worldpose-gt-all-json` if these are stored elsewhere. The project does not distribute these derived labels. Training on frozen ball features requires a separate feature cache and a training checkpoint. Pass their locations with `--cache-root` and `--checkpoint`. The inference checkpoint in 01 is intended for prediction.
+The training indexer also needs role and ball pseudo-labels under `outputs/pseudo_labels/` and projected person boxes at `outputs/player_detection_eval/worldpose_gt_boxes_all.json`. Set `--pseudo-root` or `--worldpose-gt-all-json` if these are stored elsewhere. The project does not distribute these derived labels. Training on frozen ball features requires a separate feature cache and a training checkpoint. Pass their locations with `--cache-root` and `--checkpoint`. The published inference checkpoint (`weights/soccer_yolo_unified.pt`) is intended for prediction.
 
 ```bash
 python -m soccer_recon.perception.data.prepare_index --help

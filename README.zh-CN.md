@@ -37,7 +37,7 @@
 | [在线体验四段比赛](https://soccer4d.github.io/#interactive-examples) | 支持 WebGL2 的浏览器，无需安装或 API 密钥。 |
 | [重建自己的视频](#重建自己的视频) | [三个项目文件和上游模型](#2-下载重建资源)，以及支持看图的智能体或模型 API。 |
 | [复现已保存的重建结果](#复现已保存的重建结果) | 复现包及其对应的原始帧，无需重新调用模型。 |
-| [在本地运行演示](#在本地运行演示) | 在线四段请使用[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)，另一套六段本地样例使用 05 包。 |
+| [在本地运行演示](#在本地运行演示) | [网站仓库](https://github.com/Soccer4D/soccer4d.github.io)（含主页四段比赛，无需推理权重）。 |
 
 ## 重建自己的视频
 
@@ -58,7 +58,7 @@ python -m playwright install chromium
 
 ### 2. 下载重建资源
 
-**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。先创建目标目录，再将下表中的三个文件放到对应路径。
+**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)（以下三个必需文件位于 `required/` 子目录中）。先创建目标目录，再将下表中的三个文件下载并放到对应路径。
 
 ```bash
 mkdir -p weights assets/appearance
@@ -88,9 +88,9 @@ curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/s
 ```
 
 <details>
-<summary>检查六个必需文件，或使用已有的 RC3 资源包</summary>
+<summary>检查六个必需文件</summary>
 
-在仓库根目录运行以下命令，只会列出缺失或为空的文件。要核对具体版本，请比对[单文件 SHA-256 校验值](docs/ASSETS.md#file-checksums)。
+在仓库根目录运行以下命令，只会列出缺失或为空的文件。要核对具体版本，请比对 [SHA-256 校验值](docs/ASSETS.md#file-checksums)。
 
 ```bash
 for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
@@ -100,16 +100,9 @@ do
 done
 ```
 
-如果已按授权取得 RC3 的 01、02、03 包，可以跳过上面的手动下载与放置步骤，直接执行下方命令。脚本会核对[压缩包校验值](configs/asset_checksums.txt)并在本地解压，覆盖同名文件。
-
-```bash
-PACKS=/path/to/release_packages
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 01_ 02_ 03_
-```
-
 </details>
 
-[可选的 2D 姿态模型](docs/ASSETS.md#optional-2d-pose-model)用于姿态对比。通用 YOLO 权重无法替代 Soccer4D 联合模型。只有训练或评测时才需要准备[训练数据集](docs/DATASETS.md)。
+完整的公开资源下载清单见 [docs/ASSETS.md](docs/ASSETS.md#public-download-checklist)，其中也包含可选的 [Blender 渲染素材](#渲染回放)（`face_library/` 与球场贴图）以及用于姿态对比的[可选 2D 姿态模型](docs/ASSETS.md#optional-2d-pose-model)。通用 YOLO 权重无法替代 Soccer4D 联合模型。只有训练或评测时才需要准备[训练数据集](docs/DATASETS.md)。
 
 ### 3. 在 Chat 中重建（推荐）
 
@@ -175,19 +168,11 @@ python scripts/visual_review.py \
 
 ## 在本地运行演示
 
-**项目主页的四段比赛。** 网站仓库包含静态页面和演示素材。克隆后通过 HTTP 启动，打开[本机网页](http://127.0.0.1:8765/)。只需 Git、Python 3 和支持 WebGL2 的浏览器。
+[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)包含项目主页四段比赛的静态页面和演示素材。克隆后通过 HTTP 启动，打开[本机网页](http://127.0.0.1:8765/)。只需 Git、Python 3 和支持 WebGL2 的浏览器。
 
 ```bash
 git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
 python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
-```
-
-**另有六段本地样例（可选）。** 如果你已有 [RC3 的 05 包](docs/ASSETS.md)，用 Ctrl+C 停止前一个服务，回到重建仓库根目录执行以下命令，再打开[本地样例库](http://127.0.0.1:8765/)。
-
-```bash
-PACKS=/path/to/release_packages
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 05_
-python demo/serve.py 8765 --local
 ```
 
 ## 渲染回放
@@ -201,10 +186,16 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>渲染两个 Blender 版本</summary>
 
-安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需下载[人脸贴图库](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link)放到 `assets/appearance/face_library/`（详见[球员外观说明](docs/ASSETS.md#player-appearance)）。世界杯主题的广告牌和看台可直接从官网仓库下载；欧冠主题广告牌可单独下载 [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) 放到 `assets/stadium/ucl_led_v21.png`。如果已有 04 包，也可按[球场素材说明](docs/ASSETS.md#stadium-textures)直接解压。
+安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图（脚本会自动基于 `smplx_pbr_mesh.bin` 和 `SMPLX_NEUTRAL.npz` 生成 `smplx_uv_mesh.bin`）。先从公开渠道下载以下可选的 Blender 素材：
+
+| 来源 | 下载内容 | 放置位置 |
+| --- | --- | --- |
+| Google Drive（`optional_blender/`） | [face_library/](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) — 25 张 UV 人脸贴图（`p1.jpg`–`p25.jpg`） | `assets/appearance/face_library/` |
+| Google Drive（`optional_blender/`） | [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) — 欧冠主题广告牌（用于 `ucl25` 主题） | `assets/stadium/ucl_led_v21.png` |
+| 官网仓库（下方 `curl` 下载） | 世界杯主题广告牌与看台贴图 | `assets/stadium/lusail_led_v21.png` 和 `assets/stadium/wc2022_crowd_stands.png` |
 
 ```bash
-mkdir -p assets/stadium
+mkdir -p assets/appearance/face_library assets/stadium
 STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
 curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
 curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png

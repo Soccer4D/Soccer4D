@@ -6,7 +6,8 @@ All three rendering styles consume the exact same `web/` reconstruction bundle (
 
 - **WebGL2 Real-Time**: Modern Chromium/Chrome or Node.js Playwright/headless capture (`scripts/render_webgl.py`).
 - **Blender Studio & Blender Raytracing (Cinema v2.2)**: Blender **4.2+** with CUDA/OptiX GPU support (CPU fallback supported but slower).
-- [Download the stadium textures](ASSETS.md#stadium-textures) from the website repository and Google Drive, or use an existing copy of pack 04.
+- Run [scripts/upgrade_appearance.py](../scripts/upgrade_appearance.py) on a copy of your `web/` directory first to build `smplx_uv_mesh.bin` and player UV textures (requires the [face library](ASSETS.md#player-appearance) from Google Drive).
+- [Download the stadium textures](ASSETS.md#stadium-textures) from the website repository and Google Drive.
 
 ## CLI Usage
 

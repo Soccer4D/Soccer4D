@@ -37,7 +37,7 @@ A close match in the broadcast view can still hide a depth error. At a shallow c
 | [Explore four plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
 | [Reconstruct a new clip](#reconstruct-your-own-clip) | [Three project files and the upstream models](#2-download-the-reconstruction-assets), plus a vision-capable agent or API. |
 | [Replay a saved reconstruction](#replay-a-saved-reconstruction) | A review bundle and its matching source frames. No new model calls. |
-| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the four online plays, or pack 05 for the separate six-scene gallery. |
+| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the four online plays. No inference weights needed. |
 
 ## Reconstruct your own clip
 
@@ -58,7 +58,7 @@ python -m playwright install chromium
 
 ### 2. Download the reconstruction assets
 
-**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). Create the target folders first, then place the three files below at their paths.
+**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link) (the three required files are under `required/`). Create the target folders first, then download and place them at the paths below.
 
 ```bash
 mkdir -p weights assets/appearance
@@ -88,9 +88,9 @@ curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/s
 ```
 
 <details>
-<summary>Check the six required files or use existing RC3 archives</summary>
+<summary>Verify the six required files</summary>
 
-Run this from the repository root. It prints only missing or empty files. For exact versions, compare the [individual SHA-256 checksums](docs/ASSETS.md#file-checksums).
+Run this from the repository root. It prints only missing or empty files. To verify exact file versions, compare against the [SHA-256 checksums](docs/ASSETS.md#file-checksums).
 
 ```bash
 for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
@@ -100,16 +100,9 @@ do
 done
 ```
 
-If you already have authorized copies of RC3 packs 01–03, you can install them **instead of** the manual steps above. The installer checks the [archive hashes](configs/asset_checksums.txt) and extracts the files locally. It overwrites matching paths.
-
-```bash
-PACKS=/path/to/release_packages
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 01_ 02_ 03_
-```
-
 </details>
 
-The [optional 2D pose model](docs/ASSETS.md#optional-2d-pose-model) is for pose comparison. A standard YOLO checkpoint cannot replace the Soccer4D joint model. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
+See [docs/ASSETS.md](docs/ASSETS.md#public-download-checklist) for the complete public download checklist, including optional [Blender rendering assets](#render-a-replay) (`face_library/` and stadium textures) and the [optional 2D pose model](docs/ASSETS.md#optional-2d-pose-model) for pose comparison. A standard YOLO checkpoint cannot replace the Soccer4D joint model. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
 
 ### 3. Reconstruct in Chat (recommended)
 
@@ -182,19 +175,11 @@ Open `outputs/replay/review_run.json`. Check that `different_files` is empty and
 
 ## Run the demos locally
 
-**Four plays from the project page.** The website repository contains the static viewer and its media. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
+The [website repository](https://github.com/Soccer4D/soccer4d.github.io) contains the static viewer and media for the four plays on the project page. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
 
 ```bash
 git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
 python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
-```
-
-**Optional six-scene gallery.** If you already have [RC3 pack 05](docs/ASSETS.md), stop the previous server with Ctrl+C. From the reconstruction repository root, run the commands below and open [the gallery](http://127.0.0.1:8765/).
-
-```bash
-PACKS=/path/to/release_packages
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 05_
-python demo/serve.py 8765 --local
 ```
 
 ## Render a replay
@@ -208,10 +193,16 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>Render both Blender versions</summary>
 
-Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face texture library](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) placed under `assets/appearance/face_library/` (see [Player appearance](docs/ASSETS.md#player-appearance)). Download the World Cup boards and stands from the website repository below, grab the optional [Champions League board](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) (`assets/stadium/ucl_led_v21.png`), or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
+Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py) (which automatically builds `smplx_uv_mesh.bin` from `smplx_pbr_mesh.bin` and `SMPLX_NEUTRAL.npz`). Download the optional Blender assets from public sources first:
+
+| Source | What to download | Destination |
+| --- | --- | --- |
+| Google Drive (`optional_blender/`) | [face_library/](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) — 25 UV facial textures (`p1.jpg`–`p25.jpg`) | `assets/appearance/face_library/` |
+| Google Drive (`optional_blender/`) | [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) — Champions League LED board (for `ucl25` theme) | `assets/stadium/ucl_led_v21.png` |
+| Website repo (via `curl` below) | World Cup LED board and stadium stands | `assets/stadium/lusail_led_v21.png` and `assets/stadium/wc2022_crowd_stands.png` |
 
 ```bash
-mkdir -p assets/stadium
+mkdir -p assets/appearance/face_library assets/stadium
 STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
 curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
 curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
