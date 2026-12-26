@@ -1,118 +1,102 @@
-# 在 Chat 和 API 中复现足球场景
+# Visual review and reproduction
 
-两种入口共用同一组复核图、提示词、JSON 校验、关节与球轨迹拟合器和导出程序。选择入口时，先确定要保留哪些判断。
+After [reconstructing a clip](GUIDE.md), use the initial reconstruction to review the footage again or a saved review bundle to reproduce a result. Run the commands below from the repository root with the project environment active.
 
-| 目标 | 入口参数 | 是否请求模型 |
+| Goal | Inputs and options | Visual review |
 | --- | --- | --- |
-| 原样复现已确认的场景 | `--review-bundle` 加原始帧目录 | 否，读取已保存的解并验证输出 |
-| 保留复核结论，重新做数值拟合 | `--review-bundle` 加 `--refit-review` | 否，设备和库版本可能引入数值差异 |
-| 只更新旧场地，保留已拟合动作与轨迹 | `--review-bundle` 加 `--refresh-pitch` | 否，重新导出并生成复核图 |
-| 对已有初版重新看图和修正 | `--review-base` 加新的输出目录 | Chat 看图或 API 调用多模态模型 |
-| 从新素材开始完整重建 | Chat 使用 Skill，API 加 `--visual-review` | 需要规划和视觉复核 |
+| Review an initial reconstruction | `--review-base` and a fresh output directory | The Chat agent or the selected API service inspects the images. |
+| Resume an interrupted review | The same initial reconstruction, output directory and review settings | The runner reuses validated replies and continues with the remaining work. |
+| Reproduce a result exactly | `--review-bundle` and the original frames or a matching initial reconstruction | No model calls. The runner restores the saved solution and verifies the output. |
+| Refit the motion using saved judgments | `--review-bundle` and `--refit-review` | No model calls. Hardware and library versions can affect numerical results. |
+| Update the pitch while keeping the motion and trajectory | `--review-bundle` and `--refresh-pitch` | No model calls. The runner exports the scene and regenerates the review images. |
 
-## 复现这次迪马利亚片段
+## Review an initial reconstruction in Chat
 
-在项目根目录运行。原片为 `000001.jpg` 至 `000878.jpg`，50 fps。去除广告牌并更新草皮后的结果在 `outputs/di_maria_clean_pitch_v2`。复现包在 `outputs/di_maria_clean_pitch_v2/review_bundle`，包含初版、相机、原始姿态预测、规划、可见球心与估计段、遮挡前后关系、分队、关节目标、已拟合参数和校验清单。
-
-### Chat 提示词
-
-> 请按 soccer-3d-reconstruction 使用 outputs/di_maria_clean_pitch_v2/review_bundle 和原始帧目录 data/worldcup/ARG_FRA_2022_Di_Maria_frames，原样复现第 1–878 帧、50 fps 的已复核结果。输出到新目录，检查 15 项校验，启动本地网页预览。
-
-Chat 实际执行以下命令。API 命令可单独运行。两者都用新目录，防止覆盖已有版本。
+The [Chat reconstruction example](GUIDE.md#chat-reconstruction) uses frames 0–99 at 25 fps. The runner reads the frame numbers and frame rate from the initial reconstruction. Set `--review-base` to its location and choose a new `--work-dir` for the first review.
 
 ```bash
-export PYTHONPATH=.
-P=python
-D=data/worldcup/ARG_FRA_2022_Di_Maria_frames
-B=outputs/di_maria_clean_pitch_v2/review_bundle
-"$P" -m soccer_recon.reconstruction.run_visual_review \
-  --review-bundle "$B" --images-dir "$D" --frame-start 1 --frame-end 878 --fps 50 \
-  --work-dir outputs/di_maria_chat_replay
-```
-
-### API 入口
-
-```bash
-PYTHONPATH=. python \
-  -m soccer_recon.reconstruction.run_api_reconstruction \
-  --review-bundle outputs/di_maria_clean_pitch_v2/review_bundle \
-  --images-dir data/worldcup/ARG_FRA_2022_Di_Maria_frames \
-  --frame-start 1 --frame-end 878 --fps 50 --work-dir outputs/di_maria_api_replay
-```
-
-此路径在读取模型配置前就进入复现流程，无需 API Key。若要从已有初版恢复，可用 `--review-base 初版目录` 代替 `--images-dir`。否则程序会在输出目录旁创建带 `_initial` 后缀的初版。源帧、初版文件、证据和拟合参数按 SHA-256 校验。帧号、帧率或文件内容不符时会报错。
-
-### 如何验收
-
-打开输出目录中的 `review_run.json`，确认 `different_files` 为空、`checked_files` 各项为真。此片默认校验 15 个文件，覆盖相机、球员与球轨迹、动画、草皮贴图、GLB、外观、5 套球衣和复核记录。网页缓存时间戳、打包时间与日志不计入场景校验。API 入口的 `api_usage.json` 应有空的 `api_calls`。保留默认 GLB 导出才能执行全部 15 项检查。
-
-本次 878 帧中有 845 帧使用球心观测、33 帧估计球位，拟合使用了 1,427 个可见关节目标。近似球位和单目纵深仍有不确定性。文件一致性验证的是复现程度，独立三维精度需要另行评测。
-
-```bash
-python3 -m http.server 8743 --bind 127.0.0.1 --directory outputs/di_maria_api_replay/web
-```
-
-浏览器访问 [本地预览](http://127.0.0.1:8743/)。如果命令运行在远程机器，可转发对应端口，或在复现命令加 `--export-offline-html`，下载 `web/offline_replay.html` 直接打开。离线页包含渲染与原画，GLB 另存。
-
-## 旧场地升级
-
-新建场景的网页、离线 HTML 和 GLB 均不生成广告牌。草皮仅使用对齐到场地平面的草地像素，遮挡和白线位置由附近草皮补齐。白线、球门和球网由渲染器绘制。复核时对照 `comparison.jpg` 下方的草皮边缘和原机位渲染，检查固定人影、重复边线或图标残留。
-
-使用[Skill 中的场地更新命令](../.agents/skills/soccer-3d-reconstruction/SKILL.md#select-the-requested-run)升级含旧草皮的复现包。两个入口均支持 `--refresh-pitch`，它与 `--refit-review` 互斥。需要保存好的拟合解、原始 JPG 和本地 WebGL2 复核环境。升级会跳过旧包里发生变化的 `data.json`、`scene.glb` 和 `pitch_rgb.jpg`，核验其余参考文件，并创建新的复现包。再用新包原样复现即可校验全部新文件。对带旧广告牌的复现包使用 `--refit-review` 时，会同步升级场地并重新生成复核图，场地相关文件会与旧包存在差异。只有原样重放旧包时，历史 GLB 才会保留原有几何以匹配旧校验值。
-
-## 新片段如何复用同一套流程
-
-### Chat 提示词
-
-> 请按 soccer-3d-reconstruction 重建「素材路径」第 N–M 帧，帧率 F。按窗口对比原图、预测骨架和原机位渲染，复核足球、球衣、身份、动作和触球前后关系。完成两轮视觉复核，保存可复现包并启动预览。
-
-Chat 按 [Skill](../.agents/skills/soccer-3d-reconstruction/SKILL.md) 先生成初版，再执行共享入口。下面的 `W` 指向初版，`V` 指向新目录。
-
-```bash
-W=outputs/recon_example
-V=outputs/recon_example_reviewed
-PYTHONPATH=. python \
-  -m soccer_recon.reconstruction.run_visual_review --review-base "$W" --work-dir "$V"
-```
-
-Chat 助手负责读 `$V/review_requests/pending.json`，逐窗查看 `system.txt`、`prompt.txt` 和四张对比图，写入各自的 `reply.json` 后重复同一条命令。必要时请求 `detail_frames`，再看补图。每次恢复都会沿用已验证的答复。只有助手实际对照后确认无需调整时才写 `{}`。有待处理列表时，复核仍在进行中。
-
-### API 自动执行
-
-沿用 [API 配置](GUIDE.md)，将 `PROFILE` 和素材范围换成自己的值。下面示范对同一素材重新规划和看图，会使用配置的多模态服务并产生相应费用。
-
-```bash
-P=python
-PROFILE=gpt-4.1
-W=outputs/di_maria_new_api
-PYTHONPATH=. "$P" -m soccer_recon.reconstruction.run_api_reconstruction \
-  --model-name "$PROFILE" --images-dir data/worldcup/ARG_FRA_2022_Di_Maria_frames \
-  --frame-start 1 --frame-end 878 --fps 50 --work-dir "$W" \
-  --visual-review --review-window 60 --review-rounds 2 --review-steps 260
-```
-
-默认每 60 帧一个复核窗口，至多两轮。878 帧共 15 窗，两轮基础复核 30 次请求，另计初版规划、条件物理复查、补图和格式重试。使用 `--no-reflection` 只跳过初版的条件物理复查。为保留现有 API 命令的费用行为，从原素材运行须显式加 `--visual-review`。使用 `--provider mock` 只验证程序，不具备看图纠错能力。
-
-若在视觉复核期间断连，保留初版、已保存的回复和相同复核参数，用下面的命令继续。手头只有初版时也可将 `--review-base` 指向该目录，并给 `--work-dir` 一个新的目录。
-
-```bash
-PYTHONPATH=. "$P" -m soccer_recon.reconstruction.run_api_reconstruction \
-  --model-name "$PROFILE" --review-base "$W/initial" --work-dir "$W" \
+python scripts/visual_review.py \
+  --review-base outputs/chat_clip --work-dir outputs/chat_clip_reviewed \
   --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-### 每轮实际检查什么
+If `outputs/chat_clip_reviewed/review_requests/pending.json` exists, the runner is waiting for the agent. Follow [step 5 of the workspace Skill](../.agents/skills/soccer-3d-reconstruction/SKILL.md#5-compare-the-replay-to-the-source-and-refine-it) for each pending window.
 
-1. 每个窗口用原机位真实 WebGL 渲染抽样对照原帧，逐帧提供球区裁剪，补充球员身份对照和关节放大图。需要看清更多动作时可在回复中指定补图帧。
-2. 以源帧号和初版球员 ID 记录可见球心、触球部位、遮挡顺序和换人或换队证据。看不清的球可结合前后速度、触球、重力飞行与反弹估计，保留估计标记。真实出画和镜头跳切分开处理。
-3. 将原始预测网格的旋转映射到相同骨架，保持骨长，根据可见关节、轮廓、地面和触球条件调整动作。球衣与身份按本片证据修正。个别帧、球队配色和特殊动作都保存在本片记录中。
-4. 合并窗口证据，从同一初版拟合。下一轮对比修订后的渲染，可新增、更新或撤销判断。最后输出抽样验收图和数值报告。达到轮次上限仍有新增修改时，应检查最后一轮的验收图，保留未解问题。
+1. Read `system.txt` and `prompt.txt` in the request directory. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg` and `actors.jpg`.
+2. Write `reply.json` in that directory. Return `{}` only after comparing the images and confirming that no changes are needed. To inspect more frames, list their source frame numbers in `detail_frames` and review the additional images.
+3. Rerun the same command after each batch. Keep the initial reconstruction, output directory and review settings unchanged. Once the pending list disappears, check for `review_run.json` and `prediction_lock.sha256`, then inspect the final review images.
 
-共享 [提示词与校验](../soccer_recon/reconstruction/review_schema.py)、[对照图生成](../soccer_recon/reconstruction/review_images.py)、[调度](../soccer_recon/reconstruction/run_visual_review.py) 和 [求解器](../soccer_recon/reconstruction/visual_review.py) 都位于仓库中。重新询问模型可能得到不同判断，实际效果还受模型视觉能力和原图清晰度影响。需要精确重放时保留本次证据和拟合解。
+## Resume an interrupted API review
 
-## 保存与迁移
+[Configure the vision model](GUIDE.md#configure-a-vision-model) first. Use the following command only if the [API reconstruction example](GUIDE.md#run-an-api-reconstruction) already created `outputs/clip/initial/` and reached visual review. For a new run, use the example with `--video` and `--visual-review`. The selected service receives images and may charge for requests.
 
-- 新片复核结束后自动生成 `工作目录/review_bundle/`，可用 `--freeze-review 路径` 指定目的地。每次新复核使用独立目录。保留原始 JPG 目录或初版的完整 `raw_jsons`，视频输入应保留解码出的对应帧。包里的网页压缩图片不能替代原帧。
-- `review_requests/` 保存逐窗材料和答复，`review_run.json` 记录每轮变化，`qa/` 保存对照图，`web/visual_review.json` 保存最终证据。API 调用统计见 `api_usage.json`。用 `sha256sum -c prediction_lock.sha256` 在输出目录检查已锁定文件。
-- 复现需要本仓库对应版本和 soccer Python 环境。重新看图还需要 Playwright、Chromium 和 WebGL2。可通过 `SOCCER_PLAYWRIGHT_NODE`、`SOCCER_PLAYWRIGHT_PACKAGE`、`SOCCER_CHROMIUM_EXECUTABLE` 指定路径。重新拟合需要项目的 SMPL-X 资源，默认设备为 `cuda:0`。
-- 工作区的 `outputs/` 和 `data/` 不随 Git 保存。迁移本例时保留 `outputs/di_maria_clean_pitch_v2/web/review_bundle.zip`、本仓库对应版本和原始 JPG。将 ZIP 解压到单独目录，使用其中的 `review_bundle/` 作为 `--review-bundle`。之前的 `outputs/di_maria_repro_bundle` 对应较早的拟合结果，保留原有 14 项校验。
+```bash
+python scripts/api_reconstruct.py \
+  --config configs/vlm_api_config.yaml --model-name example \
+  --review-base outputs/clip/initial --work-dir outputs/clip \
+  --review-window 60 --review-rounds 2 --review-steps 260
+```
+
+Omit `--video`, `--images-dir` and `--raw-dir` when resuming. Reuse the original model profile, window size, round count, fitting steps and export options. If you have a standalone initial reconstruction, point `--review-base` to it and choose a new `--work-dir`. A locked result directory cannot serve as the output of a new run.
+
+The defaults allow up to 60 frames per window and two rounds. For 100 frames, two windows over two full rounds usually produce four standard review requests. Initial planning, conditional physics checks, extra images and format retries count separately. Review can stop early if merging the replies leaves the solution unchanged. See `review_run.json` for the actual rounds and `api_usage.json` for the calls. The `mock` profile tests the local workflow without evaluating a model's visual judgments.
+
+## What to check in each round
+
+1. Compare the source footage, predicted skeletons and WebGL renders from the broadcast camera. Ball crops cover every frame. Full-frame comparisons start with up to eight frames per window. The runner adds frames for players who appear briefly and would otherwise be missed. Request additional frames to inspect specific actions.
+2. Use source frame numbers and the initial player IDs to record visible ball centers, body parts involved in contact, occlusion order, player identities and team assignments. Estimate an occluded ball's position from velocities before and after the gap, contacts, gravity and rebounds. Mark estimates explicitly. Distinguish the ball leaving the frame from a camera cut.
+3. Map the predicted mesh rotations to the same skeleton. Keep bone lengths fixed while adjusting poses to visible joints, silhouettes, ground contact and ball contact. Correct kits and identities using evidence from this clip. Keep frame numbers, colors and action decisions in the clip's own records.
+4. Merge the evidence across windows and fit from the same initial reconstruction. In the next round, inspect the revised renders and add, revise or withdraw judgments. If the final round still changes the fit, inspect the final images and record unresolved issues.
+
+See the [reply format](../.agents/skills/soccer-3d-reconstruction/visual-review.md), [prompts and validation](../soccer_recon/reconstruction/review_schema.py), [comparison images](../soccer_recon/reconstruction/review_images.py), [review runner](../soccer_recon/reconstruction/run_visual_review.py) and [solver](../soccer_recon/reconstruction/visual_review.py).
+
+## Reproduce a saved result exactly
+
+Use the matching code revision, a complete review bundle and either the original frames or the matching initial reconstruction. The repository and public demos do not include the inputs needed for exact reproduction.
+
+Choose either command below. Both use `outputs/clip/review_bundle/` and `outputs/clip/raw_jsons/` from the [API reconstruction example](GUIDE.md#run-an-api-reconstruction). The runner checks frame numbers and SHA-256 hashes, so the original frames must match byte for byte. For the Chat example, use `outputs/chat_clip_reviewed/review_bundle/` and `outputs/chat_clip/raw_jsons/`. For another clip, adjust the range and frame rate or omit `--frame-start`, `--frame-end` and `--fps` to read them from the bundle.
+
+### Chat or command line
+
+> Use the `soccer-3d-reconstruction` Skill with `outputs/clip/review_bundle` and `outputs/clip/raw_jsons` to reproduce the reviewed result exactly for frames 0–99 at 25 fps. Write to a new directory, verify the bundle manifest and start the local web preview.
+
+```bash
+python scripts/visual_review.py \
+  --review-bundle outputs/clip/review_bundle --images-dir outputs/clip/raw_jsons \
+  --frame-start 0 --frame-end 99 --fps 25 --work-dir outputs/replay
+```
+
+### API entry point
+
+```bash
+python scripts/api_reconstruct.py \
+  --review-bundle outputs/clip/review_bundle --images-dir outputs/clip/raw_jsons \
+  --frame-start 0 --frame-end 99 --fps 25 --work-dir outputs/replay_api
+```
+
+Neither command needs an API key. With `--images-dir`, the runner creates an initial reconstruction in a sibling directory ending in `_initial`. Both paths must be new. To use a matching initial reconstruction directly, replace `--images-dir outputs/clip/raw_jsons` with `--review-base outputs/clip/initial`.
+
+### Verify and preview the result
+
+- In the new directory's `review_run.json`, check that `different_files` is empty and every entry in `checked_files` is true. The checks follow `reference_sha256` in `review_bundle/manifest.json`. If the bundle includes a GLB file, leave the default GLB export enabled to verify it.
+- For the API entry point, `api_calls` in `api_usage.json` should be empty. Matching files confirm reproduction. Evaluating 3D accuracy requires a separate assessment.
+- For the API entry point, replace `outputs/replay/web` below with `outputs/replay_api/web`. Open the [local preview](http://127.0.0.1:8739/) on the host running the command and press `Ctrl+C` to stop the server. On a remote machine, forward the port or add `--export-offline-html` during reproduction and download `web/offline_replay.html`. Save the GLB separately.
+
+```bash
+python -m http.server 8739 --bind 127.0.0.1 --directory outputs/replay/web
+```
+
+## Refit the motion or update the pitch
+
+Add one of these mutually exclusive options to a reproduction command and choose a new `--work-dir`.
+
+- `--refit-review` reuses saved judgments to fit the player motion and ball trajectory again. It requires the project's SMPL-X assets and defaults to `cuda:0`. Numerical results may change. It also updates the pitch for bundles with legacy advertising boards.
+- `--refresh-pitch` preserves the fitted motion and trajectory. It requires the saved solution, matching source frames, Playwright and Chromium with WebGL2. The runner skips the old hashes for the changed files `web/data.json`, `web/scene.glb` and `web/pitch_rgb.jpg`, verifies the remaining reference files and writes a new bundle. Reproduce that bundle exactly to verify the updated files.
+
+The updated pitch uses grass pixels aligned with the pitch plane. Nearby turf fills occlusions and painted lines. The renderer draws the markings, goals and nets. Inspect the turf edges in `comparison.jpg` for stationary player silhouettes, duplicate lines or leftover graphics. Exact reproduction of a legacy bundle can retain the original GLB geometry to match its checksum.
+
+## Save and transfer a review
+
+- A completed review creates `review_bundle/` by default. Use `--freeze-review` to choose another location. Keep the code revision and original frames. For video input, preserve the decoded frames in `raw_jsons/`. Re-encoded images and compressed preview frames will fail the hash checks. When moving an image directory, keep any symbolic link targets accessible.
+- `review_requests/` contains the materials and replies for each window, `qa/` contains the final review images and `web/visual_review.json` holds the final evidence. Run `sha256sum -c prediction_lock.sha256` in the completed review directory to verify the locked files.
+- A new visual review requires Playwright, Chromium and WebGL2. To point to custom installations, set `SOCCER_PLAYWRIGHT_NODE`, `SOCCER_PLAYWRIGHT_PACKAGE` and `SOCCER_CHROMIUM_EXECUTABLE`.

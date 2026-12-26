@@ -1,15 +1,14 @@
-<h1 align="center">Soccer4D</h1>
+<h1 align="center"><img src="demo/mark.svg" alt="" width="32" height="32" align="absmiddle"> &nbsp;Soccer4D</h1>
 <p align="center"><strong>Monocular Match Reconstruction via Specialist Perception and Vision-Language Reasoning</strong></p>
 <p align="center">
-  <a href="https://soccer4d.github.io/">Project page</a> ·
-  <a href="https://soccer4d.github.io/#video">Project video</a> ·
-  <a href="https://soccer4d.github.io/#interactive-examples">Interactive demo</a> ·
-  <a href="https://soccer4d.github.io/#abstract">Abstract</a> ·
-  <a href=".agents/skills/soccer-3d-reconstruction/SKILL.md">Reconstruction Skill</a> ·
-  <a href="README.zh-CN.md">简体中文</a>
+  <a href="https://soccer4d.github.io/"><img src="docs/media/site.svg" alt="Project page" height="32" width="131" align="middle"></a>
+  <a href="https://soccer4d.github.io/#interactive-examples"><img src="docs/media/play.svg" alt="Interactive demo" height="32" width="157" align="middle"></a>
+  <a href="https://soccer4d.github.io/#video"><img src="docs/media/video.svg" alt="Video" height="32" width="85" align="middle"></a>
+  <a href="https://soccer4d.github.io/#abstract"><img src="docs/media/summary.svg" alt="Abstract" height="32" width="103" align="middle"></a>
+  &nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
-**Soccer4D turns a single broadcast clip into a 3D replay you can explore over time.** It estimates the ball’s path and each player’s position and body pose in the same pitch coordinates. Pause at a shot, rotate behind the striker, and check where the ball was relative to the kicking foot. The broadcast and the 3D scene stay on the same frame.
+**Soccer4D turns a single broadcast clip into a 3D replay.** Pause at a shot and move the camera behind the striker. The ball, the players and their body poses stay in sync with the original footage as you change viewpoints.
 
 <p align="center">
   <a href="https://soccer4d.github.io/#video">
@@ -17,44 +16,30 @@
   </a>
 </p>
 
-**Try it in your browser.** Open [the volley at frame 114](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples). Step through the contact, then drag the 3D view to see the spacing between players. Explore [3D player meshes](https://soccer4d.github.io/#motion) or scrub the [ball-height curve](https://soccer4d.github.io/#trajectory) to track a high pass during a counterattack. All four examples run in a WebGL2 browser without installing models.
+<p align="center"><a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#render-a-replay">Rendering</a> &nbsp;·&nbsp; <a href="#-benchmarks">Benchmarks</a> &nbsp;·&nbsp; <a href="#documentation">Documentation</a></p>
 
-## How Soccer4D reconstructs a play
+## Quick start
 
-**Did the player touch the ball?** In the 50 fps example from the paper, the ball leaves a player’s foot at frame 062. At frame 096 it overlaps another player in the image. The surrounding frames show no touch. The next contact is a left-footed volley at frame 104. The ball stays in flight for 0.84 seconds. Splitting it at frame 096 would introduce a false change of motion.
+Reconstruct a pass or shot from a few seconds of your own footage. Choose a continuous shot with clear pitch markings.
 
-1. **Calibrate the camera.** Pitch markings link image pixels to positions on the field. Tracked background features bridge short gaps in calibration.
-2. **Estimate players and ball.** A shared network detects people and the ball, estimates SMPL-X body meshes and predicts ball height. Tracking connects observations across frames.
-3. **Identify contacts and solve motion.** A vision-language model (VLM) uses frames, close-ups and motion cues to locate touches and bounces. Soccer4D fits physics models to suitable flights and rolls, combines them with the image track and height estimates, and uses reliable contact positions to refine the striking leg.
-4. **Render and review.** The agent compares the broadcast with projected skeletons and a WebGL render from the broadcast camera. It revisits ambiguous contacts, occlusions and identity changes, then checks the revised motion from another angle.
-
-A close match in the broadcast view can still hide a depth error. At a shallow camera angle, a small error in ball height can shift its estimated position by several metres. Check occluded intervals and depth warnings before using the exported tracks for analysis.
-
-## Choose a starting point
-
-| Goal | What you need |
-| --- | --- |
-| [Explore four plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
-| [Reconstruct a new clip](#reconstruct-your-own-clip) | [Three project files and the upstream models](#2-download-the-reconstruction-assets), plus a vision-capable agent or API. |
-| [Replay a saved reconstruction](#replay-a-saved-reconstruction) | A review bundle and its matching source frames. No new model calls. |
-| [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the four online plays. No inference weights needed. |
-
-## Reconstruct your own clip
-
-Choose one continuous shot with visible pitch markings. For a first run, use a few seconds around a pass or shot. Keep the original frame rate and use a fresh output directory for each run.
+Before installing, make sure you can obtain the [three project files](#2-download-the-reconstruction-assets) and register for an [SMPL-X account](https://smpl-x.is.tue.mpg.de/download.php).
 
 ### 1. Install the environment
 
-This example uses Linux, Bash and Python 3.10. Run subsequent commands from the repository root. Inference defaults to `cuda:0`. Use PyTorch and torchvision builds compatible with your GPU and driver. Visual review requires Chromium with WebGL2. Install FFmpeg for video export.
+We tested this setup on Linux x86-64 with Python 3.10 and an NVIDIA driver compatible with CUDA 12.1. Install Git, Conda and curl, then run these commands in Bash. For other GPUs or drivers, choose compatible builds from the [PyTorch installation guide](https://pytorch.org/get-started/locally/).
 
 ```bash
 git clone https://github.com/Soccer4D/Soccer4D.git
 cd Soccer4D
 conda create -n soccer4d python=3.10 -y
 conda activate soccer4d
-python -m pip install -e ".[review]"
+python -m pip install -e ".[review]" torch==2.4.0 torchvision==0.19.0
+python -m pip check
+python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__); assert torch.cuda.is_available(), 'CUDA unavailable'"
 python -m playwright install chromium
 ```
+
+Run the remaining commands from the repository root. Inference defaults to `cuda:0`. Visual review needs Chromium with WebGL2. MP4 export requires FFmpeg with `libx264`.
 
 ### 2. Download the reconstruction assets
 
@@ -106,7 +91,7 @@ See [docs/ASSETS.md](docs/ASSETS.md#public-download-checklist) for the complete 
 
 ### 3. Reconstruct in Chat (recommended)
 
-Open the cloned repository in Codex or Antigravity with a vision-capable agent that can run commands in the environment above. Replace the four placeholders and send this prompt. If the agent cannot find the workspace Skill, ask it to read [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md) in the same workspace.
+Open the repository with an agent that can inspect images and run commands. Fill in the video path, first frame, last frame and original frame rate, then send the prompt.
 
 > Follow the `soccer-3d-reconstruction` Skill to reconstruct a 3D soccer scene from frame `<start>` through frame `<end>` of `<video or frame directory>` at `<fps>` fps. Compare the original footage, predicted skeletons and broadcast-camera renders window by window. Complete two rounds of visual review, save the reproducibility bundle and start a local web preview.
 
@@ -119,7 +104,14 @@ Open the cloned repository in Codex or Antigravity with a vision-capable agent t
 
 Frame ranges include both endpoints. Video indices start at 0. For an image sequence, use the frame IDs in the filenames. For example, frames 0–99 at 25 fps cover four seconds.
 
+If the agent cannot find the Skill, ask it to read [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md) in the cloned repository.
+
+<details>
+<summary>How the agent reviews the reconstruction</summary>
+
 The agent plans segments of about 4.5 seconds with 1 second of overlap. Visual review then uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparison starts with up to eight frames per window and automatically adds frames for players whose brief appearances would otherwise be missed. The reviewer can request more detail. Review can end early if a round produces no changes. See `review_run.json` for the actual rounds and the [review protocol](.agents/skills/soccer-3d-reconstruction/visual-review.md) for the evidence format.
+
+</details>
 
 <details>
 <summary>Run the pipeline with a vision API instead</summary>
@@ -146,7 +138,12 @@ The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outp
 
 ### 4. Inspect the result
 
-The Chat workflow starts a local preview. To reopen it, point the server at the reviewed `web/` directory reported by the agent. For the API example above, run the command below and open [localhost:8739](http://127.0.0.1:8739/).
+The agent opens a preview of your replay. Compare the original and reconstructed views, then rotate the camera to check where the foot meets the ball.
+
+<details>
+<summary>Reopen your replay and inspect the exported files</summary>
+
+To reopen it, point the server at the reviewed `web/` directory reported by the agent. For the API example above, run the command below and open [localhost:8739](http://127.0.0.1:8739/).
 
 ```bash
 python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
@@ -160,27 +157,7 @@ python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
 | `web/scene.glb` | Open the exported animation in a glTF viewer. The glTF camera uses a pinhole model. |
 | `review_bundle/` | Keep this with the original frames and code revision for later reproduction. |
 
-## Replay a saved reconstruction
-
-For the API video example, keep the frames extracted into `outputs/clip/raw_jsons/`. For image input, retain the original numbered files. The working directory can contain symbolic links to them. Preview images do not have the same checksums. After setup, point `--images-dir` at the matching source frames and choose unused paths for `outputs/replay/` and its sibling `outputs/replay_initial/`. The following command restores the saved fit without calling a vision model.
-
-```bash
-python scripts/visual_review.py \
-  --review-bundle outputs/clip/review_bundle \
-  --images-dir outputs/clip/raw_jsons \
-  --work-dir outputs/replay
-```
-
-Open `outputs/replay/review_run.json`. Check that `different_files` is empty and that `checked_files` covers the expected exports. The [reproduction guide](docs/VISUAL_REVIEW.md) also covers refitting and updating a pitch.
-
-## Run the demos locally
-
-The [website repository](https://github.com/Soccer4D/soccer4d.github.io) contains the static viewer and media for the four plays on the project page. Clone it once, serve it over HTTP and open [localhost:8765](http://127.0.0.1:8765/). You only need Git, Python 3 and a WebGL2 browser.
-
-```bash
-git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
-python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
-```
+</details>
 
 ## Render a replay
 
@@ -193,16 +170,10 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>Render both Blender versions</summary>
 
-Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py) (which automatically builds `smplx_uv_mesh.bin` from `smplx_pbr_mesh.bin` and `SMPLX_NEUTRAL.npz`). Download the optional Blender assets from public sources first:
-
-| Source | What to download | Destination |
-| --- | --- | --- |
-| Google Drive (`optional_blender/`) | [face_library/](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) — 25 UV facial textures (`p1.jpg`–`p25.jpg`) | `assets/appearance/face_library/` |
-| Google Drive (`optional_blender/`) | [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) — Champions League LED board (for `ucl25` theme) | `assets/stadium/ucl_led_v21.png` |
-| Website repo (via `curl` below) | World Cup LED board and stadium stands | `assets/stadium/lusail_led_v21.png` and `assets/stadium/wc2022_crowd_stands.png` |
+Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face textures from pack 03](docs/ASSETS.md#player-appearance) (**External link pending**). Download the World Cup boards and stands from the website repository below, or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
 
 ```bash
-mkdir -p assets/appearance/face_library assets/stadium
+mkdir -p assets/stadium
 STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
 curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
 curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
@@ -230,7 +201,97 @@ See the [rendering guide](docs/BLENDER_RENDERING.md) for stadium themes, camera 
 
 </details>
 
-## Development and licensing
+## 📊 Benchmarks
+
+Detection results show AP / AR (%). **Bold** marks the best values, including ties. A dash (—) means no result was reported.
+
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" align="left">Model</th>
+      <th colspan="2">⚽ Ball detection<br>AP<sub>50</sub> / AR<sub>50</sub>@3 ↑</th>
+      <th colspan="3">🏃 Person detection<br>AP<sub>50</sub> / AR<sub>50</sub>@100 ↑</th>
+      <th rowspan="2">FPS&nbsp;↑</th>
+    </tr>
+    <tr><th nowrap>SoccerNet-v3D</th><th nowrap>GSR-2025</th><th nowrap>SoccerNet-v3</th><th nowrap>WorldPose</th><th nowrap>GSR-2025</th></tr>
+  </thead>
+  <tbody>
+    <tr><th colspan="7" align="left">Zero-shot detectors · COCO</th></tr>
+    <tr><td align="left" nowrap>YOLOv8x</td><td align="center">22.2&#8239;/&#8239;44.7</td><td align="center">29.2&#8239;/&#8239;48.4</td><td align="center">87.6&#8239;/&#8239;94.7</td><td align="center">94.1&#8239;/&#8239;97.6</td><td align="center">89.3&#8239;/&#8239;93.9</td><td align="center">83.8</td></tr>
+    <tr><td align="left" nowrap>YOLO11x</td><td align="center">17.5&#8239;/&#8239;42.5</td><td align="center">31.0&#8239;/&#8239;49.3</td><td align="center">86.7&#8239;/&#8239;94.9</td><td align="center">93.8&#8239;/&#8239;97.8</td><td align="center">89.8&#8239;/&#8239;94.4</td><td align="center">82.8</td></tr>
+    <tr><td align="left" nowrap>YOLO26x</td><td align="center">34.8&#8239;/&#8239;53.4</td><td align="center">35.1&#8239;/&#8239;52.7</td><td align="center">86.0&#8239;/&#8239;94.9</td><td align="center">94.3&#8239;/&#8239;97.9</td><td align="center">90.3&#8239;/&#8239;<strong>94.5</strong></td><td align="center">89.6</td></tr>
+    <tr><td align="left" nowrap>RT-DETR-X</td><td align="center">31.2&#8239;/&#8239;45.1</td><td align="center">22.7&#8239;/&#8239;40.7</td><td align="center">87.8&#8239;/&#8239;<strong>96.0</strong></td><td align="center">92.0&#8239;/&#8239;96.5</td><td align="center">87.5&#8239;/&#8239;92.4</td><td align="center"><strong>178.4</strong></td></tr>
+    <tr><th colspan="7" align="left">Soccer-specific models</th></tr>
+    <tr><td align="left" nowrap>YOLO-SN-Ball</td><td align="center">59.2&#8239;/&#8239;70.5</td><td align="center">36.5&#8239;/&#8239;53.6</td><td align="center">—</td><td align="center">—</td><td align="center">—</td><td align="center">119.2</td></tr>
+    <tr><td align="left" nowrap>YOLO-SN-Ball-Opt</td><td align="center"><strong>83.7</strong>&#8239;/&#8239;<strong>90.9</strong></td><td align="center"><strong>38.8</strong>&#8239;/&#8239;56.2</td><td align="center">—</td><td align="center">—</td><td align="center">—</td><td align="center">116.9</td></tr>
+    <tr><td align="left" nowrap>SoccerMaster</td><td align="center">—</td><td align="center">—</td><td align="center">78.9&#8239;/&#8239;87.2</td><td align="center">93.5&#8239;/&#8239;97.8</td><td align="center"><strong>92.2</strong>&#8239;/&#8239;94.2</td><td align="center">36.2</td></tr>
+    <tr><th colspan="7" align="left">Unified perception</th></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">68.5&#8239;/&#8239;83.6</td><td align="center">31.8&#8239;/&#8239;<strong>56.7</strong></td><td align="center"><strong>94.0</strong>&#8239;/&#8239;<strong>96.0</strong></td><td align="center"><strong>96.7</strong>&#8239;/&#8239;<strong>98.6</strong></td><td align="center">90.5&#8239;/&#8239;93.7</td><td align="center">64.0</td></tr>
+  </tbody>
+</table>
+
+We measured throughput on a single NVIDIA A800 at each model’s input resolution (Table 2).
+
+<details>
+<summary><strong>3D player meshes · WorldPose</strong></summary>
+
+<table>
+  <thead><tr><th align="left">Method</th><th>Coverage (%) ↑</th><th>MPJPE (mm) ↓</th><th>PVE (mm) ↓</th><th>Pelvis error (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap>HMR&nbsp;2.0</td><td align="center"><strong>99.3</strong></td><td align="center">79.2</td><td align="center">—</td><td align="center">3.67</td></tr>
+    <tr><td align="left" nowrap>SMPLer-X-B32</td><td align="center"><strong>99.3</strong></td><td align="center">79.9</td><td align="center">98.2</td><td align="center">4.05</td></tr>
+    <tr><td align="left" nowrap>SAT-HMR</td><td align="center">79.0</td><td align="center">120.3</td><td align="center">—</td><td align="center">6.11</td></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">99.2</td><td align="center"><strong>38.9</strong></td><td align="center"><strong>44.2</strong></td><td align="center"><strong>1.44</strong></td></tr>
+  </tbody>
+</table>
+
+Full WorldPose test set, 13,141 frames (Table 3). Only Soccer4D used WorldPose supervision during training.
+
+</details>
+
+<details>
+<summary><strong>Ball height · Dual-View Broadcast</strong></summary>
+
+<table>
+  <thead><tr><th align="left">Method</th><th>Overall MAE (m) ↓</th><th>Low MAE (m) ↓</th><th>High MAE (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap>Fixed&nbsp;0.11&nbsp;m</td><td align="center">0.385</td><td align="center"><strong>0.093</strong></td><td align="center">1.562</td></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center"><strong>0.217</strong></td><td align="center">0.128</td><td align="center"><strong>0.574</strong></td></tr>
+    <tr><td align="left" nowrap>Codex</td><td align="center">0.227</td><td align="center">0.119</td><td align="center">0.665</td></tr>
+  </tbody>
+</table>
+
+Mean absolute error before trajectory fitting on 3,528 valid frames from one held-out match. High balls have a reference height above 0.50 m (701 frames). Codex used GPT 6.3 Astra (Table 4).
+
+</details>
+
+<details>
+<summary><strong>3D ball localization · ISSIA-Soccer</strong></summary>
+
+<table>
+  <thead><tr><th align="left">Method</th><th>Covered ↑</th><th>R@1 m (%) ↑</th><th>Mean error (m) ↓</th><th>P90 error (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">551</td><td align="center">13.7</td><td align="center">3.195</td><td align="center">5.840</td></tr>
+    <tr><td align="left" nowrap>Codex</td><td align="center"><strong>702</strong></td><td align="center">86.8</td><td align="center">0.374</td><td align="center">0.705</td></tr>
+    <tr><td align="left" nowrap>Fit-g</td><td align="center">271</td><td align="center">35.1</td><td align="center">0.349</td><td align="center">0.849</td></tr>
+    <tr><td align="left" nowrap>Fusion&nbsp;+&nbsp;review</td><td align="center"><strong>702</strong></td><td align="center"><strong>90.1</strong></td><td align="center"><strong>0.326</strong></td><td align="center"><strong>0.613</strong></td></tr>
+  </tbody>
+</table>
+
+Coverage and recall use all 706 annotations. Missing predictions count as misses. Mean and P90 errors use the 265 annotations covered by all four methods. Fit-g and fusion use events identified by Codex (GPT 6.3 Astra, Table 5).
+
+</details>
+
+## Documentation
+
+| Task | Guide |
+| --- | --- |
+| Set up a reconstruction | [Workspace Skill](.agents/skills/soccer-3d-reconstruction/SKILL.md) · [Models and assets](docs/ASSETS.md) |
+| Follow the pipeline | [Stages and intermediate files](docs/GUIDE.md) · [Training data](docs/DATASETS.md) |
+| Export a replay | [WebGL and Blender](docs/BLENDER_RENDERING.md) |
+
+<details>
+<summary>Source layout and tests</summary>
 
 The [pipeline guide](docs/GUIDE.md) explains the stages and intermediate files. The implementation is under [`soccer_recon/`](soccer_recon/), command-line entry points are under [`scripts/`](scripts/) and regression tests are under [`tests/`](tests/). To run the tests in the environment above, use the following commands.
 
@@ -239,6 +300,8 @@ python -m pip install -e ".[dev]"
 python -m pytest -q -rs tests/
 ```
 
-The original Soccer4D code is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the other parties it defines. Other users may use the code commercially under the license terms. Earlier MIT grants remain in effect.
+</details>
 
-[Third-party components](third_party/README.md) retain their own licenses, including [PnLCalib](third_party/PnLCalib/LICENSE) and [ball3d](third_party/ball3d/LICENSE). Model weights, SMPL-X data, textures and broadcast footage have separate terms. Review the [distribution boundaries](docs/DATASETS.md#distribution-boundaries) before sharing assets or results.
+## License
+
+Original Soccer4D code is licensed under [MITNC-1.0](LICENSE). [Third-party code](third_party/README.md), models and data are subject to their [respective terms](docs/DATASETS.md#distribution-boundaries).

@@ -1,38 +1,51 @@
 # Multi-Style Rendering Guide (WebGL2, Blender v1 & Cinema v2.2 Raytracing)
 
-All three rendering styles consume the exact same `web/` reconstruction bundle (`data.json`, `smplx_uv_mesh.bin`, `smplx_anim.bin`, `players_appearance.json`, `player_uv_textures.json`, `uv_*.jpg`) without altering player motion or 3D ball trajectories.
+Use the reviewed `web/` directory from your reconstruction. WebGL can record it directly. Blender Standard (`v1`) and Blender Cinematic (`raytrace`) need an additional UV mesh and player textures. Prepare them once on a copy of the replay. Both renderers reuse the reconstructed player motion, ball trajectory and camera data.
 
 ## Prerequisites
 
-- **WebGL2 Real-Time**: Modern Chromium/Chrome or Node.js Playwright/headless capture (`scripts/render_webgl.py`).
-- **Blender Studio & Blender Raytracing (Cinema v2.2)**: Blender **4.2+** with CUDA/OptiX GPU support (CPU fallback supported but slower).
-- Run [scripts/upgrade_appearance.py](../scripts/upgrade_appearance.py) on a copy of your `web/` directory first to build `smplx_uv_mesh.bin` and player UV textures (requires the [face library](ASSETS.md#player-appearance) from Google Drive).
-- [Download the stadium textures](ASSETS.md#stadium-textures) from the website repository and Google Drive.
+Run the following commands from the repository root in the [reconstruction environment](../README.md#1-install-the-environment). Replace `outputs/clip/web` with your reviewed directory. Both MP4 exporters require FFmpeg with the `libx264` encoder on your `PATH`.
+
+- **WebGL** uses Playwright and a Chromium build with WebGL2. The README installation includes the Python `review` extra and `python -m playwright install chromium`.
+- **Blender** uses Blender 4.2 and Cycles. The examples select NVIDIA GPU 0. Install the [player appearance files and UV face textures](ASSETS.md#player-appearance) before upgrading a standard replay.
+- **Stadium textures** are available from the [download instructions](ASSETS.md#stadium-textures) or pack 04. Blender Cinematic reads `assets/stadium/wc2022_crowd_stands.png` for both themes.
 
 ## CLI Usage
 
-```bash
-# Blender Studio (clean stadium lighting, 4K turf, 11 cm FIFA markings)
-python scripts/render_blender.py \
-  --renderer v1 \
-  --web-dir outputs/my_clip/web \
-  --out-dir outputs/my_clip/blender_v1 \
-  --out-mp4 outputs/my_clip/blender_studio.mp4 \
-  --theme auto \
-  --gpus 0,1,2,3
+### Record WebGL
 
-# Blender Raytracing (Cinema v2.2) (Cycles PBR turf relief, LED boards, tiered stands)
-python scripts/render_blender.py \
-  --renderer raytrace \
-  --web-dir outputs/my_clip/web \
-  --out-dir outputs/my_clip/blender_rt \
-  --out-mp4 outputs/my_clip/blender_raytrace.mp4 \
-  --theme auto \
-  --gpus 0,1,2,3
+```bash
+python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip/replay.mp4
 ```
+
+### Prepare the Blender input
+
+Set `BLENDER_BIN` to the executable path, or omit the export if `blender` is already on your `PATH`. Choose a fresh destination for the copy. The upgrade writes new appearance files in place.
+
+```bash
+export BLENDER_BIN=/path/to/blender
+python -c "import shutil; shutil.copytree('outputs/clip/web', 'outputs/presentation/web')"
+python scripts/upgrade_appearance.py --web-dir outputs/presentation/web --theme auto
+```
+
+If the replay already contains `smplx_uv_mesh.bin`, `player_uv_textures.json` and the referenced `uv_*.jpg` files, you can skip the upgrade and point both commands below at that replay.
+
+### Render Blender Standard and Cinematic
+
+```bash
+python scripts/render_blender.py --renderer v1 --web-dir outputs/presentation/web \
+  --out-dir outputs/presentation/v1 --out-mp4 outputs/presentation/v1.mp4 --gpus 0
+
+python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentation/web \
+  --out-dir outputs/presentation/raytrace --out-mp4 outputs/presentation/raytrace.mp4 --gpus 0
+```
+
+For a short test, append `--start-frame 0 --end-frame 10` to either Blender command. This renders the first ten frames. These arguments use zero-based positions in the exported replay and exclude the end index. For multiple GPUs, replace `--gpus 0` with a comma-separated list of available IDs such as `--gpus 0,1`. Worker logs are in the `logs/` subdirectory of each output directory.
+
+On the first run, Cycles may spend several minutes loading or compiling GPU kernels before writing the first frame. If the worker log shows `Loading render kernels`, allow time for compilation and check that the user cache directory is writable.
 
 ## Themes & Lighting Notes
 
-- `--theme auto` inspects clip metadata and automatically selects `wc2022` (Lusail FIFA World Cup LEDs) or `ucl25` (UEFA Champions League LEDs).
-- Both renderers use symmetric 10-bank full-pitch floodlights to guarantee uniform left/right illumination across wide broadcast pans.
-- All ball meshes use exact FIFA Size 5 geometry (`r = 0.115 m`, 32-panel truncated icosahedron), matching the broadcast source and WebGL2 viewer 1:1.
+- `--theme auto` selects the stadium from the replay metadata. To override it, use `--theme wc2022` or `--theme ucl25`. The original Champions League board texture is in pack 04.
+- Both renderers use stadium floodlights. Cinematic adds effects such as motion blur. Pass `--no-motion-blur` to disable it in Cinematic.
+- `--camera-mode broadcast` follows the original camera. With `--camera-mode orbit`, the view starts from the broadcast camera and begins its transition after replay index 38.
