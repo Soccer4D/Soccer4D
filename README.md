@@ -58,19 +58,17 @@ python -m playwright install chromium
 
 ### 2. Download the reconstruction assets
 
-**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). You need the three files below for a new clip.
+**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). Create the target folders first, then place the three files below at their paths.
+
+```bash
+mkdir -p weights assets/appearance
+```
 
 | Soccer4D file | Save under the repository root |
 | --- | --- |
 | [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — joint model for detection, player meshes and ball height | `weights/soccer_yolo_unified.pt` |
 | [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — player PBR mesh | `assets/appearance/smplx_pbr_mesh.bin` |
 | [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — base player kit template | `assets/appearance/kit_template.png` |
-
-Create the folders below, then place the three files at the paths above.
-
-```bash
-mkdir -p weights assets/appearance
-```
 
 **Get the remaining files from their original providers.** The commands below download the two single-view calibration models and the recommended mean parameters. The SMPL-X body model requires a separate login.
 

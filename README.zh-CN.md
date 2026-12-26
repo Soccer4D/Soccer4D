@@ -58,19 +58,17 @@ python -m playwright install chromium
 
 ### 2. 下载重建资源
 
-**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。重建新视频需要下表中的三个文件。
+**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。先创建目标目录，再将下表中的三个文件放到对应路径。
+
+```bash
+mkdir -p weights assets/appearance
+```
 
 | Soccer4D 文件 | 放置路径（相对仓库根目录） |
 | --- | --- |
 | [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — 检测、人体网格和球高联合模型 | `weights/soccer_yolo_unified.pt` |
 | [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — 球员 PBR 网格 | `assets/appearance/smplx_pbr_mesh.bin` |
 | [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — 基础球衣模板 | `assets/appearance/kit_template.png` |
-
-先创建目录，再按上表放入文件。
-
-```bash
-mkdir -p weights assets/appearance
-```
 
 **其余资源从官方渠道获取。** 下方命令可直接下载两份单机位标定权重和建议使用的平均参数。SMPL-X 人体模型需要单独登录官网下载。
 
