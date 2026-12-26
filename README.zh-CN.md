@@ -17,7 +17,7 @@
   </a>
 </p>
 
-<p align="center"><a href="#快速开始">快速开始</a> &nbsp;·&nbsp; <a href="#渲染回放">渲染回放</a> &nbsp;·&nbsp; <a href="#-基准评测">基准评测</a> &nbsp;·&nbsp; <a href="#使用文档">使用文档</a></p>
+<p align="center"><a href="#快速开始">快速开始</a> &nbsp;·&nbsp; <a href="#渲染回放">渲染回放</a> &nbsp;·&nbsp; <a href="#感知模型">感知模型</a> &nbsp;·&nbsp; <a href="#-基准评测">基准评测</a> &nbsp;·&nbsp; <a href="#使用文档">使用文档</a></p>
 
 ## 快速开始
 
@@ -89,7 +89,11 @@ done
 
 详见[资源清单](docs/ASSETS.md#public-download-checklist)和[球员与球衣外观](docs/ASSETS.md#player-appearance)。通用 YOLO 权重无法替代 Soccer4D 联合模型。仅训练或评测时需要[训练数据集](docs/DATASETS.md)。
 
-### 3. 在 Chat 中重建（推荐）
+### 3. 运行重建
+
+以下两种方式任选其一，底层共用同一套相机标定、感知网络、物理求解器与视觉复核流程。
+
+#### 方式一：在 Chat 中重建（推荐）
 
 打开项目仓库，选择能查看图像并执行命令的智能体。填入视频路径、起始帧、结束帧和原始帧率后，发送以下提示词。
 
@@ -99,17 +103,7 @@ done
 
 如果智能体没有自动找到 Skill，可以让它读取当前仓库的 [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md)。
 
-<details>
-<summary>智能体如何逐窗复核</summary>
-
-智能体先按约 4.5 秒一段规划，相邻片段重叠 1 秒。视觉复核另按每窗最多 60 帧进行。球的局部特写覆盖每一帧。全幅对比每窗先选最多 8 帧，若漏掉短暂出现的球员，系统会自动补帧。
-
-`pose_sequence_*.jpg` 按需分页，逐帧展示重点球员，在触球、扑救和交叠前后可同时展示多人。智能体对比头部特写与全身动作，按需补看细节，逐项填写 `pose_checks`。若一轮没有改动，复核就会结束。若最后一轮改变了拟合结果，仅对有动作复核目标的窗口再做一轮只读验收。示例与覆盖范围见[复核指南](docs/VISUAL_REVIEW.md)。
-
-</details>
-
-<details>
-<summary>也可以通过视觉模型 API 运行</summary>
+#### 方式二：通过视觉模型 API 重建
 
 首次运行时复制配置文件。在 `example` 配置项下填写模型和服务地址，通过环境变量提供 `OPENAI_API_KEY`。这条路径会向配置的服务商发送图像，可能产生费用。请使用获准共享的素材。
 
@@ -130,6 +124,13 @@ python scripts/api_reconstruct.py \
 上例共 100 帧，两轮完整复核需要 4 次请求，最终验收最多再加 2 次。每次请求会带上该窗口的全部图页，图片增多可能增加费用。初始规划、按需进行的物理检查、补图请求和重试另计。实际调用统计见 `api_usage.json`。
 
 初版存放在 `outputs/clip/initial/`，复核后的网页在 `outputs/clip/web/`。若复核中断，可保留原工作目录与复核设置，移除原始输入和帧参数，改用 `--review-base outputs/clip/initial` 继续。
+
+<details>
+<summary>视觉复核如何逐窗执行（两种方式共用）</summary>
+
+规划阶段先按约 4.5 秒一段分窗，相邻片段重叠 1 秒。视觉复核另按每窗最多 60 帧进行。球的局部特写覆盖每一帧。全幅对比每窗先选最多 8 帧，若漏掉短暂出现的球员，系统会自动补帧。
+
+`pose_sequence_*.jpg` 按需分页，逐帧展示重点球员，在触球、扑救和交叠前后可同时展示多人。复核时会对比头部特写与全身动作，按需补看细节，逐项填写 `pose_checks`。若一轮没有改动，复核就会结束。若最后一轮改变了拟合结果，仅对有动作复核目标的窗口再做一轮只读验收。示例与覆盖范围见[复核指南](docs/VISUAL_REVIEW.md)。
 
 </details>
 
@@ -198,6 +199,107 @@ python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentat
 球场主题、相机选项及多 GPU 渲染见[渲染指南](docs/BLENDER_RENDERING.md)。
 
 </details>
+
+## 感知模型
+
+Soccer4D 统一感知模型（`weights/soccer_yolo_unified.pt`，基于 YOLO11x-P2 骨干）在单个权重文件中同时完成 **4 类二维检测**（足球 `ball`、球员 `player`、门将 `goalkeeper`、裁判 `referee`）、**三维 SMPL-X 球员网格估计**与**单目三维球高估计**。你可以直接用它对图片或视频做独立推理，也可以按下方两阶段方案重新训练。
+
+### 1. 训练数据集与下载方式
+
+第一阶段在三个公开数据集上联合训练四类检测头与三维 SMPL-X 网格头；第二阶段冻结第一阶段权重，在转播或多视角三维球数据上训练因果三维球高头（所有数据集请保存在 Git 仓库之外或保持未跟踪）：
+
+| 数据集 | 训练阶段与监督信号 | 获取与下载方式 | 本地目录 |
+| --- | --- | --- | --- |
+| [WorldPose](https://eth-ait.github.io/WorldPoseDataset/) | 第一阶段：二维人体框与三维 SMPL-X 网格 | 在 [WorldPose 项目主页](https://eth-ait.github.io/WorldPoseDataset/)提交数据申请并同意视频使用协议，下载后放置 `split_assignment.json`、`splits/training_supervised.txt`、`frames/<clip>/` 和 `annotations/<clip>/`。 | `data/worldpose/data/worldpose_full_20261013/`（或通过 `SOCCER4D_WORLDPOSE_ROOT` 指定） |
+| [SoccerNet-v3](https://www.soccer-net.org/data) | 第一阶段：转播画面二维人员与足球检测 | 在 [SoccerNet 数据页面](https://www.soccer-net.org/data)注册并签署 NDA，按官方 `SoccerNetDownloader` 说明下载 v3 图像与 `Labels-v3.json`。 | `data/soccernet_v3/` |
+| [ISSIA-CNR Soccer](https://pspagnolo.jimdofree.com/download/) | 第一阶段（二维检测）与第二阶段（三维球高） | 从 [ISSIA-CNR 下载页面](https://pspagnolo.jimdofree.com/download/)获取 6 机位视频（`original/videos`）及 ViPER XGTF 标注（`original/annotations`）；如需训练球高头，还可从 [SoccerNet-v3D v1.0.0](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) 下载 `ISSIA-3D.csv` 和 `issia_calibration.json`。 | `data/issia_soccer/` |
+| **Dual-View Broadcast**（自建） | 第二阶段：转播视角三维球高（7 场比赛、860 段、93 万帧） | 因比赛转播版权限制不公开分发。可按下方双视角三角化流程基于同步转播+全景战术画面自行构建，或直接使用公开的 ISSIA-CNR Soccer 训练第二阶段。 | — |
+
+**三维足球位置标注方法（Dual-View Broadcast）。** 该数据集将每场比赛的主转播画面与同步宽视角全景战术画面配对（共 7 场比赛，按 5 / 1 / 1 划分训练/验证/测试集，得到 45,461 / 8,274 / 3,708 个有效 25 帧三维球窗口）。先用 [PnLCalib](https://github.com/mguti97/PnLCalib) 将两路同步视角标定到同一球场坐标系，再用 SoccerNet-v3D 检测器分别定位两路画面中的二维球心，最后参考 [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D) 对两条标定后的视线进行**双视角三角化**，从而自动获得公制三维球坐标与球高标注。
+
+迁移学习初始化请下载 COCO 预训练权重 `yolo11x.pt` 并放到 `weights/yolo11x.pt`：
+
+```bash
+mkdir -p weights
+curl -fL https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt -o weights/yolo11x.pt
+```
+
+> 为统一各数据集的四类二维标注（YOLO11x 场上人体检测并与 WorldPose SMPL-X 框对齐、SoccerNet-v3D 二维球检测以及 SoccerMaster 角色分类），`prepare_index` 需要派生伪标签（`outputs/pseudo_labels/`）与 WorldPose 投影人体框（`outputs/player_detection_eval/worldpose_gt_boxes_all.json`），目录规范见 [docs/DATASETS.md](docs/DATASETS.md)。
+
+### 2. 模型训练
+
+先构建三个公开数据集的统一索引，再联合训练四类检测头与三维 SMPL-X 网格头。训练时 `issia_soccer` 与 `soccernet_v3` 批次仅更新检测分支，`worldpose` 批次联合更新检测分支与三维网格头。
+
+```bash
+# 1) 构建三个公开数据集的统一 train/val/test 索引
+python -m soccer_recon.perception.data.prepare_index \
+  --out-dir outputs/data_index \
+  --issia-root data/issia_soccer \
+  --soccernet-root data/soccernet_v3 \
+  --worldpose-root data/worldpose/data/worldpose_full_20261013
+
+# 2) 单卡训练检测头 + 三维 SMPL-X 网格头
+python -m soccer_recon.perception.train \
+  --index-dir outputs/data_index \
+  --pretrained-yolo11x weights/yolo11x.pt \
+  --run-dir outputs/soccer_yolo/exp1 --device cuda:0
+
+# 或多卡 DDP 训练（以 8 卡为例）
+torchrun --nproc_per_node=8 -m soccer_recon.perception.train \
+  --index-dir outputs/data_index \
+  --pretrained-yolo11x weights/yolo11x.pt \
+  --run-dir outputs/soccer_yolo/exp1
+```
+
+<details>
+<summary>在 ISSIA-Soccer 上训练球高头并导出统一推理权重</summary>
+
+使用训练权重（`last.pt`）在 ISSIA-Soccer 上提取冻结特征缓存，训练 3 组随机种子的球高头集成，最后合并导出为不含 SMPL-X 参数缓冲区的单一推理权重。
+
+```bash
+CKPT=outputs/soccer_yolo/exp1/last.pt
+CACHE=outputs/cache/ball_height/issia_soccer
+
+python -m soccer_recon.perception.ball_height_cache \
+  --dataset issia_soccer --checkpoint "$CKPT" --cache-root "$CACHE"
+
+python -m soccer_recon.perception.train_ball_height \
+  --dataset issia_soccer --name issia_height \
+  --checkpoint "$CKPT" --cache-root "$CACHE" --eval-test
+
+python -m soccer_recon.perception.export_unified \
+  --base-checkpoint "$CKPT" \
+  --height-exp-dir outputs/soccer_yolo/ball_height/issia_soccer/issia_height \
+  --output weights/soccer_yolo_unified.pt
+```
+
+</details>
+
+### 3. 独立推理
+
+可直接使用 `weights/soccer_yolo_unified.pt` 对单张图片、编号帧目录（`--mode sequence`）或视频（`--mode video`）执行推理，输出紧凑 JSON/JSONL 结果及可选的可视化叠加图/视频。
+
+```bash
+# 单图推理：二维检测 + 三维 SMPL-X 网格 + 球高 + PnLCalib 相机标定 + 可视化
+python -m soccer_recon.perception.infer_unified \
+  --mode image \
+  --checkpoint weights/soccer_yolo_unified.pt \
+  --input /path/to/frame.jpg \
+  --output outputs/perception/frame_pred.json \
+  --save-vis outputs/perception/frame_vis.jpg \
+  --run-pnlcalib
+
+# 视频推理（输入为编号帧目录时将 --mode video 改为 --mode sequence）
+python -m soccer_recon.perception.infer_unified \
+  --mode video \
+  --checkpoint weights/soccer_yolo_unified.pt \
+  --input /path/to/clip.mp4 \
+  --output outputs/perception/clip_pred.jsonl \
+  --save-vis outputs/perception/clip_vis.mp4 \
+  --run-pnlcalib
+```
+
+如果只需要更快的纯二维检测，可追加 `--disable-mesh`；若不需要相机标定与世界坐标下的三维球/球员位置，可省略 `--run-pnlcalib`。
 
 ## 📊 基准评测
 

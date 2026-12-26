@@ -8,11 +8,11 @@ Obtain the datasets and annotations from their providers and keep them outside G
 
 | Source | Directory | Expected input |
 | --- | --- | --- |
-| ISSIA-Soccer | `data/issia_soccer/` | Six camera videos in `original/videos` and ViPER XGTF labels in `original/annotations` |
+| [ISSIA-Soccer](https://pspagnolo.jimdofree.com/download/) | `data/issia_soccer/` | Six camera videos in `original/videos` and ViPER XGTF labels in `original/annotations` |
 | [SoccerNet v3](https://www.soccer-net.org/data) | `data/soccernet_v3/` | League, season and match directories containing images and `Labels-v3.json` |
 | [WorldPose](https://eth-ait.github.io/WorldPoseDataset/) | `data/worldpose/data/worldpose_full_20261013/` | `split_assignment.json`, `splits/training_supervised.txt`, `frames/<clip>/` and `annotations/<clip>/` |
 
-WorldPose requires a data request and a separate agreement for the footage. Follow SoccerNet’s access instructions for protected content. Request the original ISSIA-Soccer videos and ViPER annotations from the dataset provider.
+WorldPose requires a data request and a separate agreement for the footage. Follow SoccerNet’s access instructions for protected content. Download the original ISSIA-Soccer videos and ViPER annotations from the [ISSIA-CNR download page](https://pspagnolo.jimdofree.com/download/).
 
 The earlier nested ISSIA and SoccerNet layouts are also recognized. Set `SOCCER4D_WORLDPOSE_ROOT` to use the same custom WorldPose directory for indexing, training, evaluation and the perception test. Root flags on the indexing command override its defaults.
 
@@ -34,7 +34,7 @@ The default index directory is `outputs/data_index/`. For transfer learning, sup
 
 ## Ball height training
 
-The [feature cache builder](../soccer_recon/perception/ball_height_cache.py) needs a training checkpoint. The unified checkpoint in pack 01 is for inference. For ISSIA-Soccer, put `ISSIA-3D.csv` and `issia_calibration.json` beside the `original/` directory under `data/issia_soccer/`. Use the same checkpoint and cache directory for feature extraction and training.
+The [feature cache builder](../soccer_recon/perception/ball_height_cache.py) needs a training checkpoint. The published unified checkpoint (`weights/soccer_yolo_unified.pt`) is for inference. For ISSIA-Soccer, download `ISSIA-3D.csv` and `issia_calibration.json` from [SoccerNet-v3D v1.0.0](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) and place them beside the `original/` directory under `data/issia_soccer/`. Use the same checkpoint and cache directory for feature extraction and training.
 
 ```bash
 CKPT=/path/to/training.pt

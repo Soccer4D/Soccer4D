@@ -93,4 +93,4 @@ Training the unified detector/mesh head (`soccer_recon/perception/train.py`) use
 
 - [WorldPose](https://eth-ait.github.io/WorldPoseDataset/): Monocular football 3D human pose & camera calibration dataset
 - [SoccerNet-v3](https://www.soccer-net.org/data): Broadcast football detection and tracking
-- **ISSIA-CNR Soccer**: Multi-camera 3D ball trajectory benchmark
+- [ISSIA-CNR Soccer](https://pspagnolo.jimdofree.com/download/): Multi-camera 3D ball trajectory benchmark (3D annotations & calibration via [SoccerNet-v3D v1.0.0](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0))

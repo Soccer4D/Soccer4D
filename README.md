@@ -17,7 +17,7 @@
   </a>
 </p>
 
-<p align="center"><a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#render-a-replay">Rendering</a> &nbsp;·&nbsp; <a href="#-benchmarks">Benchmarks</a> &nbsp;·&nbsp; <a href="#documentation">Documentation</a></p>
+<p align="center"><a href="#quick-start">Quick start</a> &nbsp;·&nbsp; <a href="#render-a-replay">Rendering</a> &nbsp;·&nbsp; <a href="#perception-model">Perception model</a> &nbsp;·&nbsp; <a href="#-benchmarks">Benchmarks</a> &nbsp;·&nbsp; <a href="#documentation">Documentation</a></p>
 
 ## Quick start
 
@@ -89,7 +89,11 @@ done
 
 See the [asset checklist](docs/ASSETS.md#public-download-checklist) and [player appearance guide](docs/ASSETS.md#player-appearance). Use the Soccer4D checkpoint for joint prediction. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
 
-### 3. Reconstruct in Chat (recommended)
+### 3. Run the reconstruction
+
+Choose one of two entry points—both share the same calibration, perception, physics solver and visual review loop.
+
+#### Option A: In Chat (recommended)
 
 Open the repository with an agent that can inspect images and run commands. Fill in the video path, first frame, last frame and original frame rate, then send the prompt.
 
@@ -106,17 +110,7 @@ Frame ranges include both endpoints. Video indices start at 0. For an image sequ
 
 If the agent cannot find the Skill, ask it to read [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md) in the cloned repository.
 
-<details>
-<summary>How the agent reviews the reconstruction</summary>
-
-The agent plans segments of about 4.5 seconds with 1 second of overlap. Visual review uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparisons start with up to eight frames per window and add frames for players who appear briefly.
-
-The `pose_sequence_*.jpg` pages follow selected players frame by frame, including multiple players around touches, saves and overlaps. The agent compares head close-ups and full-body motion, requests detail when needed and records `pose_checks` for each target. Review stops when a round makes no changes. If the last round changes the fit, the agent makes one read-only pass over windows with pose targets. See the [review guide](docs/VISUAL_REVIEW.md) for examples and coverage limits.
-
-</details>
-
-<details>
-<summary>Run the pipeline with a vision API instead</summary>
+#### Option B: Via vision API
 
 Copy the configuration once. Set the model and endpoint in the `example` profile and provide its `OPENAI_API_KEY` through your environment. The API route sends images to the configured provider and can incur charges. Use footage you have permission to share.
 
@@ -137,6 +131,13 @@ python scripts/api_reconstruct.py \
 For this 100-frame example, two full rounds take four review requests, plus up to two for final verification. Each request includes all pages for its window, so more images can increase cost. Planning, conditional physics checks, detail requests and retries count separately. See `api_usage.json` for actual calls.
 
 The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outputs/clip/web/`. To resume an interrupted review, use `--review-base outputs/clip/initial` with the same work directory and review settings, omitting the raw input and frame options.
+
+<details>
+<summary>How visual review works (both entry points)</summary>
+
+The planner segments clips into windows of about 4.5 seconds with 1 second of overlap. Visual review uses windows of up to 60 frames. Ball close-ups cover every frame. Full-frame comparisons start with up to eight frames per window and add frames for players who appear briefly.
+
+The `pose_sequence_*.jpg` pages follow selected players frame by frame, including multiple players around touches, saves and overlaps. The reviewer compares head close-ups and full-body motion, requests detail when needed and records `pose_checks` for each target. Review stops when a round makes no changes. If the last round changes the fit, one read-only pass runs over windows with pose targets. See the [review guide](docs/VISUAL_REVIEW.md) for examples and coverage limits.
 
 </details>
 
@@ -205,6 +206,107 @@ python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentat
 See the [rendering guide](docs/BLENDER_RENDERING.md) for stadium themes, camera options and multi-GPU rendering.
 
 </details>
+
+## Perception model
+
+The unified Soccer4D perception model (`weights/soccer_yolo_unified.pt`, YOLO11x-P2 backbone) jointly predicts **4-class 2D detections** (`ball`, `player`, `goalkeeper`, `referee`), **3D SMPL-X player meshes**, and **monocular 3D ball height** from a single checkpoint. You can run it directly on images or videos without the full reconstruction pipeline, or train it using the two-stage recipe below.
+
+### 1. Training datasets and downloads
+
+Stage 1 trains the 4-class detector and 3D SMPL-X mesh head on three public datasets; Stage 2 freezes Stage 1 and trains the causal 3D ball-height head on broadcast or multi-camera 3D ball data (keep all datasets outside Git):
+
+| Dataset | Training role & supervision | How to obtain | Local directory |
+| --- | --- | --- | --- |
+| [WorldPose](https://eth-ait.github.io/WorldPoseDataset/) | Stage 1: 2D person boxes & 3D SMPL-X meshes | Submit the data request and accept the footage agreement on the [WorldPose project page](https://eth-ait.github.io/WorldPoseDataset/), then place `split_assignment.json`, `splits/training_supervised.txt`, `frames/<clip>/` and `annotations/<clip>/`. | `data/worldpose/data/worldpose_full_20261013/` (or set `SOCCER4D_WORLDPOSE_ROOT`) |
+| [SoccerNet-v3](https://www.soccer-net.org/data) | Stage 1: broadcast 2D person & ball detection | Register and accept the NDA on the [SoccerNet data page](https://www.soccer-net.org/data), then download the v3 images and `Labels-v3.json` following the official `SoccerNetDownloader` instructions. | `data/soccernet_v3/` |
+| [ISSIA-CNR Soccer](https://pspagnolo.jimdofree.com/download/) | Stage 1 (2D det) & Stage 2 (3D ball height) | Download the 6-camera videos (`original/videos`) and ViPER XGTF annotations (`original/annotations`) from the [ISSIA-CNR download page](https://pspagnolo.jimdofree.com/download/) (plus `ISSIA-3D.csv` and `issia_calibration.json` from [SoccerNet-v3D v1.0.0](https://github.com/mguti97/SoccerNet-v3D/releases/tag/v1.0.0) for ball-height training). | `data/issia_soccer/` |
+| **Dual-View Broadcast** *(in-house)* | Stage 2: broadcast 3D ball height (7 matches, 860 clips, 930k frames) | Not redistributed due to broadcast rights. Replicate with synchronized broadcast + tactical footage using the triangulation method below, or train Stage 2 on public ISSIA-CNR Soccer. | — |
+
+**How 3D ball positions are annotated (Dual-View Broadcast).** Each match pairs the main broadcast feed with a synchronized wide tactical camera (7 matches; 5 / 1 / 1 train / val / test split giving 45,461 / 8,274 / 3,708 valid 25-frame 3D ball windows). Both views are calibrated onto the same pitch coordinate system with [PnLCalib](https://github.com/mguti97/PnLCalib), the 2D ball center is detected in both views using the SoccerNet-v3D detector, and the paired calibrated viewing rays are triangulated (following [SoccerNet-v3D](https://github.com/mguti97/SoccerNet-v3D)) to recover metric 3D ball coordinates and heights automatically.
+
+For transfer learning, download the COCO-pretrained `yolo11x.pt` backbone to `weights/yolo11x.pt`:
+
+```bash
+mkdir -p weights
+curl -fL https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11x.pt -o weights/yolo11x.pt
+```
+
+> To harmonize partial 4-class labels across datasets (YOLO11x on-pitch person boxes aligned with WorldPose SMPL-X, SoccerNet-v3D 2D ball detections, and SoccerMaster role labels), `prepare_index` expects derived pseudo-labels under `outputs/pseudo_labels/` and projected WorldPose boxes at `outputs/player_detection_eval/worldpose_gt_boxes_all.json`. See [docs/DATASETS.md](docs/DATASETS.md) for the exact layout.
+
+### 2. Train the model
+
+Build the unified index across the three public datasets, then train the joint 4-class detector and 3D SMPL-X mesh head. Batches from `issia_soccer` and `soccernet_v3` update only the detector, while `worldpose` batches jointly update the detector and 3D mesh head.
+
+```bash
+# 1) Prepare the unified train/val/test index
+python -m soccer_recon.perception.data.prepare_index \
+  --out-dir outputs/data_index \
+  --issia-root data/issia_soccer \
+  --soccernet-root data/soccernet_v3 \
+  --worldpose-root data/worldpose/data/worldpose_full_20261013
+
+# 2) Train detector + 3D SMPL-X mesh head (single GPU)
+python -m soccer_recon.perception.train \
+  --index-dir outputs/data_index \
+  --pretrained-yolo11x weights/yolo11x.pt \
+  --run-dir outputs/soccer_yolo/exp1 --device cuda:0
+
+# Or multi-GPU DDP (e.g. 8 GPUs)
+torchrun --nproc_per_node=8 -m soccer_recon.perception.train \
+  --index-dir outputs/data_index \
+  --pretrained-yolo11x weights/yolo11x.pt \
+  --run-dir outputs/soccer_yolo/exp1
+```
+
+<details>
+<summary>Train the ball-height head (ISSIA-Soccer) and export a unified checkpoint</summary>
+
+Extract frozen detector features on ISSIA-Soccer using a training checkpoint (`last.pt`), train the 3-seed ball-height ensemble, and merge everything into a single SMPL-X-free inference checkpoint.
+
+```bash
+CKPT=outputs/soccer_yolo/exp1/last.pt
+CACHE=outputs/cache/ball_height/issia_soccer
+
+python -m soccer_recon.perception.ball_height_cache \
+  --dataset issia_soccer --checkpoint "$CKPT" --cache-root "$CACHE"
+
+python -m soccer_recon.perception.train_ball_height \
+  --dataset issia_soccer --name issia_height \
+  --checkpoint "$CKPT" --cache-root "$CACHE" --eval-test
+
+python -m soccer_recon.perception.export_unified \
+  --base-checkpoint "$CKPT" \
+  --height-exp-dir outputs/soccer_yolo/ball_height/issia_soccer/issia_height \
+  --output weights/soccer_yolo_unified.pt
+```
+
+</details>
+
+### 3. Standalone inference
+
+Run `weights/soccer_yolo_unified.pt` directly on a single image, a numbered frame directory (`--mode sequence`), or a video (`--mode video`) to produce compact JSON/JSONL predictions and optional overlay visualizations.
+
+```bash
+# Single image: 2D detection + 3D SMPL-X mesh + ball height + PnLCalib + visualization
+python -m soccer_recon.perception.infer_unified \
+  --mode image \
+  --checkpoint weights/soccer_yolo_unified.pt \
+  --input /path/to/frame.jpg \
+  --output outputs/perception/frame_pred.json \
+  --save-vis outputs/perception/frame_vis.jpg \
+  --run-pnlcalib
+
+# Video (use --mode sequence for a directory of numbered frames)
+python -m soccer_recon.perception.infer_unified \
+  --mode video \
+  --checkpoint weights/soccer_yolo_unified.pt \
+  --input /path/to/clip.mp4 \
+  --output outputs/perception/clip_pred.jsonl \
+  --save-vis outputs/perception/clip_vis.mp4 \
+  --run-pnlcalib
+```
+
+Pass `--disable-mesh` for faster 2D-only detection, or omit `--run-pnlcalib` if you do not need camera calibration and world-space 3D ball/player projection.
 
 ## 📊 Benchmarks
 

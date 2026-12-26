@@ -13,7 +13,7 @@ These examples use frames 0–99 of a 25 fps video, a four-second sequence inclu
 
 ## Chat reconstruction
 
-Open the repository with an agent that can inspect images and run commands. Send the [Chat prompt](../README.md#3-reconstruct-in-chat-recommended). The Skill guides the agent through preprocessing, visual planning, physics checks, the initial reconstruction and visual review of each window.
+Open the repository with an agent that can inspect images and run commands. Send the [Chat prompt](../README.md#option-a-in-chat-recommended). The Skill guides the agent through preprocessing, visual planning, physics checks, the initial reconstruction and visual review of each window.
 
 <details>
 <summary>Inspect the intermediate results manually</summary>
