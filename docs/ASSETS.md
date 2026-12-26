@@ -1,19 +1,19 @@
 # Model weights and media
 
-For a new clip, start with the [download instructions](../README.md#2-download-the-reconstruction-assets) or the [Chinese version](../README.zh-CN.md#2-下载重建资源). File paths below are relative to the repository root. The four public examples are available in the [website repository](https://github.com/Soccer4D/soccer4d.github.io) with their media. They run without inference weights.
+For a new clip, start with the [download instructions](../README.md#2-download-the-reconstruction-assets) or the [Chinese version](../README.zh-CN.md#2-下载重建资源). File paths below are relative to the repository root. Project-owned release files are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). The four public examples are available in the [website repository](https://github.com/Soccer4D/soccer4d.github.io) with their media. They run without inference weights.
 
 ## Reconstruction files
 
-- **Soccer4D model.** Obtain `weights/soccer_yolo_unified.pt` from the maintainers. It contains the detector, body mesh head and ball-height head. The project checkpoint and the two player files below have no public download link yet.
+- **Soccer4D model.** Download [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) to `weights/soccer_yolo_unified.pt`. It contains the detector, body mesh head and ball-height head.
 - **Camera calibration.** Use [PnLCalib’s single-view weights](https://github.com/mguti97/PnLCalib#weights), [SV_kp](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_kp) and [SV_lines](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_lines). Keep both names unchanged in `weights/pnlcalib/`.
 - **Body model.** Sign in to [SMPL-X](https://smpl-x.is.tue.mpg.de/download.php), follow the provider’s terms and extract the neutral model to `assets/smplx/SMPLX_NEUTRAL.npz`. Choose the SMPL-X NPZ file. Renaming a PKL or SMPL file will not work.
 - **Initialization.** Download [OpenMMLab’s mean parameters](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz) to `assets/smpl_mean_params.npz` to match the reference setup. The [mesh head](../soccer_recon/perception/mesh_head.py) has fallback values if this file is absent.
 
 ## Player appearance
 
-The standard export reads `smplx_pbr_mesh.bin` and `kit_template.png` under `assets/appearance/`. Obtain both from the project maintainers. The UV mesh in a finished website replay has a different layout.
+The standard export reads [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) and [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) under `assets/appearance/`. The UV mesh in a finished website replay has a different layout.
 
-The optional [appearance upgrade](../scripts/upgrade_appearance.py) also reads `assets/appearance/face_library/p*.jpg`. If you have authorized access to pack 03, it contains this library and the reference assets listed below. A fresh reconstruction does not require the face library.
+The optional [appearance upgrade](../scripts/upgrade_appearance.py) also reads `assets/appearance/face_library/p*.jpg`, available from the [face_library Google Drive folder](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) (or from pack 03 if you already have it). A fresh reconstruction does not require the face library.
 
 ## Optional 2D pose model
 
@@ -36,7 +36,7 @@ curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
 curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
 ```
 
-For the original Champions League boards, use `assets/stadium/ucl_led_v21.png` from pack 04. If you already have all three textures in that archive, install them together.
+For the original Champions League boards, download [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) to `assets/stadium/ucl_led_v21.png`. If you already have all three textures in pack 04, install them together.
 
 ```bash
 PACKS=/path/to/release_packages
@@ -45,10 +45,10 @@ python scripts/setup_assets.py --packages-dir "$PACKS" --only 04_
 
 ## File checksums
 
-These SHA-256 values identify the individual files in the RC3 reference archives. Run `sha256sum` on the downloaded files to compare them. A provider may publish a different version later.
+These SHA-256 values identify the standalone release files (and upstream files matching the RC3 reference setup). Run `sha256sum` on the downloaded files to compare them. A provider may publish a different version later.
 
 ```text
-db063a95e7ef7b66ead458525466005def81c26f8203b5bcbdaa10102162ecf0  weights/soccer_yolo_unified.pt
+9dec83d54716ac7b48ed6297e2ba4796581e41a709b904a06580017f59bb2cd2  weights/soccer_yolo_unified.pt
 7ea78fa76aaf94976a8eca428d6e3c59697a93430cba1a4603e20284b61f5113  weights/pnlcalib/SV_kp
 d72f4ed71734a2e3df9fa084f666e9b8adaef21bf69bac8952d6d3f970ff7455  weights/pnlcalib/SV_lines
 376021446ddc86e99acacd795182bbef903e61d33b76b9d8b359c2b0865bd992  assets/smplx/SMPLX_NEUTRAL.npz
@@ -60,6 +60,8 @@ ed5abca400c4a75bc73f6ce910cb9baf2872ab3d97787375a4e566612f364c43  assets/appeara
 eaf07f2202df4d8ef25daaa813023c48c079fc18e5dc819dfa5eff72c56d552c  assets/stadium/wc2022_crowd_stands.png
 691290c2f8635723968159cf3d380c6faa27320587932fdcf8ea18e9a11e410d  assets/stadium/ucl_led_v21.png
 ```
+
+*(Note: the earlier RC3 archive copy of `weights/soccer_yolo_unified.pt` has SHA-256 `db063a95e7ef7b66ead458525466005def81c26f8203b5bcbdaa10102162ecf0` because it included frozen SMPL-X buffers; both formats load identically using the local `assets/smplx/SMPLX_NEUTRAL.npz`.)*
 
 ## Release Package Manifest (v1.0.0-rc.3)
 

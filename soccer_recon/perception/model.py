@@ -32,6 +32,7 @@ from ultralytics.nn.tasks import DetectionModel
 from ultralytics.utils import nms as yolo_nms
 
 from .ball_height_head import BallHeightHead
+from .checkpoint_utils import prepare_soccer_yolo_state_dict, validate_soccer_yolo_load_result
 from .geometry import DEFAULT_MEAN_PARAMS, DEFAULT_SMPLX_DIR
 from .mesh_head import BoxGuidedMeshHead
 
@@ -473,6 +474,26 @@ class SoccerYolo(nn.Module):
         return param_groups
 
 
+def load_soccer_yolo_state_dict(
+    model: SoccerYolo,
+    sd: Dict[str, Any],
+    *,
+    allow_missing_ball_height: bool = False,
+) -> None:
+    """Load learned SoccerYolo weights strictly while keeping frozen SMPL-X buffers from local files."""
+    clean_sd = prepare_soccer_yolo_state_dict(
+        sd,
+        enable_mesh=model.enable_mesh,
+        enable_ball_height=model.enable_ball_height,
+    )
+    missing, unexpected = model.load_state_dict(clean_sd, strict=False)
+    validate_soccer_yolo_load_result(
+        missing,
+        unexpected,
+        allow_missing_ball_height=allow_missing_ball_height,
+    )
+
+
 def build_soccer_yolo(
     arch: str = "p2",
     pretrained_yolo11x: Optional[Path | str] = DEFAULT_YOLO11X_PT,
@@ -501,19 +522,12 @@ def build_soccer_yolo(
     )
     if ck is not None:
         sd = ck.get("ema") or ck.get("model") or ck
-        if not model.enable_mesh:
-            sd = {k: v for k, v in sd.items() if not k.startswith("mesh_head.")}
-        if not model.enable_ball_height:
-            sd = {k: v for k, v in sd.items() if not k.startswith("ball_height_head.")}
         has_bh_in_sd = any(k.startswith("ball_height_head.") for k in sd)
-        if model.enable_ball_height and not has_bh_in_sd:
-            # Base detector+mesh checkpoint (e.g. last.pt) loaded before attaching fresh/separate ball_height_head
-            missing, unexpected = model.load_state_dict(sd, strict=False)
-            bad_missing = [k for k in missing if not k.startswith("ball_height_head.")]
-            if bad_missing or unexpected:
-                raise RuntimeError(f"Base checkpoint load mismatch: missing={bad_missing}, unexpected={unexpected}")
-        else:
-            model.load_state_dict(sd, strict=True)
+        load_soccer_yolo_state_dict(
+            model,
+            sd,
+            allow_missing_ball_height=(model.enable_ball_height and not has_bh_in_sd),
+        )
     if bh_ck is not None:
         assert model.ball_height_head is not None
         bh_sd = bh_ck.get("ball_height_head") or bh_ck.get("model") or bh_ck

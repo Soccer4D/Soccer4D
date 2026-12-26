@@ -6,7 +6,7 @@ All three rendering styles consume the exact same `web/` reconstruction bundle (
 
 - **WebGL2 Real-Time**: Modern Chromium/Chrome or Node.js Playwright/headless capture (`scripts/render_webgl.py`).
 - **Blender Studio & Blender Raytracing (Cinema v2.2)**: Blender **4.2+** with CUDA/OptiX GPU support (CPU fallback supported but slower).
-- [Download the stadium textures](ASSETS.md#stadium-textures) from the website repository or use an existing copy of pack 04.
+- [Download the stadium textures](ASSETS.md#stadium-textures) from the website repository and Google Drive, or use an existing copy of pack 04.
 
 ## CLI Usage
 

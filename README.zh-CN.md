@@ -58,12 +58,13 @@ python -m playwright install chromium
 
 ### 2. 下载重建资源
 
-**先确认能否取得以下三个项目文件。** 重建新视频需要这三个文件，目前尚无公开下载链接。只想体验效果，可以[直接看四段演示](https://soccer4d.github.io/#interactive-examples)或[在本地运行](#在本地运行演示)，无需下载模型。
+**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)。重建新视频需要下表中的三个文件。只想体验效果，可以[直接看四段演示](https://soccer4d.github.io/#interactive-examples)或[在本地运行](#在本地运行演示)，无需下载模型。
 
-| 向项目维护者获取 | 放置路径（相对仓库根目录） |
+| Soccer4D 文件 | 放置路径（相对仓库根目录） |
 | --- | --- |
-| 检测、人体网格和球高联合模型 | `weights/soccer_yolo_unified.pt` |
-| 球员网格和球衣模板 | `assets/appearance/smplx_pbr_mesh.bin` 和 `assets/appearance/kit_template.png` |
+| [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — 检测、人体网格和球高联合模型 | `weights/soccer_yolo_unified.pt` |
+| [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — 球员 PBR 网格 | `assets/appearance/smplx_pbr_mesh.bin` |
+| [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — 基础球衣模板 | `assets/appearance/kit_template.png` |
 
 先创建目录，再按上表放入文件。
 
@@ -201,7 +202,7 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>渲染两个 Blender 版本</summary>
 
-安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需要另备 [03 包中的人脸贴图库](docs/ASSETS.md#player-appearance)。世界杯主题的广告牌和看台可直接从官网仓库下载。如果已有 04 包，可按[球场素材说明](docs/ASSETS.md#stadium-textures)解压，跳过这两次下载。
+安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需下载[人脸贴图库](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link)放到 `assets/appearance/face_library/`（详见[球员外观说明](docs/ASSETS.md#player-appearance)）。世界杯主题的广告牌和看台可直接从官网仓库下载；欧冠主题广告牌可单独下载 [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) 放到 `assets/stadium/ucl_led_v21.png`。如果已有 04 包，也可按[球场素材说明](docs/ASSETS.md#stadium-textures)直接解压。
 
 ```bash
 mkdir -p assets/stadium

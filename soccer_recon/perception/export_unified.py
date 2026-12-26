@@ -12,10 +12,12 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import hashlib
+import io
 import json
 from pathlib import Path
 import sys
-from typing import Any, Dict, List
+import tarfile
+from typing import Any, Dict, List, Tuple
 from zoneinfo import ZoneInfo
 
 import torch
@@ -25,7 +27,11 @@ WORKSPACE_DIR = Path(__file__).resolve().parents[2]
 if str(WORKSPACE_DIR) not in sys.path:
     sys.path.insert(0, str(WORKSPACE_DIR))
 
-from soccer_recon.perception.model import build_soccer_yolo
+from soccer_recon.perception.checkpoint_utils import (
+    SMPL_LAYER_KEY_PREFIX,
+    sanitize_unified_payload,
+    strip_smpl_layer_keys,
+)
 
 
 def _now_iso() -> str:
@@ -50,8 +56,10 @@ def export_unified_checkpoint(
 ) -> Dict[str, Any]:
     base_ck = torch.load(str(base_checkpoint), map_location="cpu", weights_only=False)
     base_sd = dict(base_ck.get(weights_key) or base_ck.get("ema") or base_ck.get("model") or base_ck)
-    # Strip any prior ball_height_head keys if present
-    base_sd = {k: v for k, v in base_sd.items() if not k.startswith("ball_height_head.")}
+    # Strip any prior ball_height_head keys and frozen SMPL-X buffers so redistributed .pt stays SMPL-X-free
+    base_sd = strip_smpl_layer_keys(
+        {k: v for k, v in base_sd.items() if not k.startswith("ball_height_head.")}
+    )
 
     components: List[Dict[str, Any]] = []
     best_single_idx = 0
@@ -95,7 +103,7 @@ def export_unified_checkpoint(
         "created": _now_iso(),
         "arch": base_ck.get("arch", "p2"),
         "input_hw": list(base_ck.get("input_hw", primary["config"]["input_shape"])),
-        "base_checkpoint": str(base_checkpoint.resolve()),
+        "base_checkpoint": base_checkpoint.name,
         "base_checkpoint_sha256": _sha256_file(base_checkpoint),
         "base_epoch": base_ck.get("epoch"),
         "base_weights_key": weights_key,
@@ -132,6 +140,8 @@ def export_unified_checkpoint(
     tmp.replace(output_path)
 
     # Strict verification: load back via build_soccer_yolo and check bitwise equality of detector + mesh!
+    from soccer_recon.perception.model import build_soccer_yolo
+
     model = build_soccer_yolo(
         arch=payload["arch"],
         checkpoint=output_path,
@@ -169,8 +179,97 @@ def export_unified_checkpoint(
     return meta
 
 
+def _load_checkpoint_source(source_path: Path) -> Tuple[Dict[str, Any], int]:
+    """Load a unified checkpoint from a .pt file or directly from a release .tar.gz archive."""
+    if source_path.name.endswith(".tar.gz") or source_path.suffix == ".tgz":
+        with tarfile.open(source_path, "r:gz") as tf:
+            member = tf.getmember("weights/soccer_yolo_unified.pt")
+            raw = tf.extractfile(member).read()
+        return torch.load(io.BytesIO(raw), map_location="cpu", weights_only=False), len(raw)
+    return torch.load(str(source_path), map_location="cpu", weights_only=False), source_path.stat().st_size
+
+
+def sanitize_unified_checkpoint(
+    source_path: Path,
+    output_path: Path,
+    *,
+    verify_model_load: bool = True,
+) -> Dict[str, Any]:
+    """Strip frozen SMPL-X buffers and local path strings from an existing unified checkpoint."""
+    raw_ck, input_bytes = _load_checkpoint_source(source_path)
+    clean_ck, removed_keys = sanitize_unified_payload(raw_ck)
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = output_path.with_suffix(output_path.suffix + ".tmp")
+    torch.save(clean_ck, str(tmp))
+    tmp.replace(output_path)
+
+    reloaded = torch.load(str(output_path), map_location="cpu", weights_only=False)
+    for sd_key in ("ema", "model"):
+        if sd_key not in reloaded:
+            continue
+        orig_sd = raw_ck[sd_key]
+        new_sd = reloaded[sd_key]
+        leaked = [k for k in new_sd if k.startswith(SMPL_LAYER_KEY_PREFIX)]
+        assert not leaked, f"Leaked SMPL-X keys in {sd_key}: {leaked}"
+        expected_keys = {k for k in orig_sd if not k.startswith(SMPL_LAYER_KEY_PREFIX)}
+        assert set(new_sd.keys()) == expected_keys, f"Key set mismatch in {sd_key}"
+        for k in expected_keys:
+            assert torch.equal(new_sd[k], orig_sd[k]), f"Bitwise mismatch on {sd_key}.{k}"
+
+    for orig_item, new_item in zip(
+        raw_ck.get("ball_height_ensemble") or [],
+        reloaded.get("ball_height_ensemble") or [],
+    ):
+        for k, v in orig_item["state_dict"].items():
+            assert torch.equal(new_item["state_dict"][k], v), f"Bitwise mismatch on ensemble.{k}"
+
+    model_load_verified = False
+    if verify_model_load:
+        from soccer_recon.perception.model import build_soccer_yolo
+
+        model = build_soccer_yolo(
+            arch=reloaded.get("arch", "p2"),
+            checkpoint=output_path,
+            enable_mesh=True,
+            enable_ball_height=True,
+            device="cpu",
+            verbose=False,
+        )
+        loaded_sd = model.state_dict()
+        ref_sd = reloaded.get("ema") or reloaded.get("model") or reloaded
+        for k, v in ref_sd.items():
+            assert torch.equal(loaded_sd[k], v), f"Model reload mismatch on {k}"
+        model_load_verified = True
+
+    out_sha = _sha256_file(output_path)
+    meta = {
+        "source_path": str(source_path),
+        "output_path": str(output_path.resolve()),
+        "input_size_mb": round(input_bytes / (1024 ** 2), 2),
+        "output_size_mb": round(output_path.stat().st_size / (1024 ** 2), 2),
+        "removed_keys_count": len(removed_keys),
+        "output_sha256": out_sha,
+        "bitwise_verified": True,
+        "model_load_verified": model_load_verified,
+    }
+    print(json.dumps(meta, indent=2, ensure_ascii=False), flush=True)
+    return meta
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--sanitize-checkpoint",
+        type=Path,
+        default=None,
+        help="Existing unified .pt (or 01_weights_perception_calib.tar.gz) to strip of SMPL-X buffers and local paths.",
+    )
+    p.add_argument(
+        "--skip-model-verify",
+        action="store_true",
+        help="Skip full SoccerYolo/SMPL-X model instantiation during --sanitize-checkpoint (still verifies bitwise tensors).",
+    )
     p.add_argument(
         "--base-checkpoint",
         type=Path,
@@ -188,6 +287,13 @@ def main() -> None:
     )
     p.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     args = p.parse_args()
+    if args.sanitize_checkpoint is not None:
+        sanitize_unified_checkpoint(
+            args.sanitize_checkpoint,
+            args.output,
+            verify_model_load=not args.skip_model_verify,
+        )
+        return
     export_unified_checkpoint(args.base_checkpoint, args.height_exp_dir, args.output, seeds=args.seeds)
 
 

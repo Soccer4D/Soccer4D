@@ -58,12 +58,13 @@ python -m playwright install chromium
 
 ### 2. Download the reconstruction assets
 
-**Check access first.** You need three Soccer4D files for a new clip. They have no public download link yet. If you only want to explore a match, [open the four replays](https://soccer4d.github.io/#interactive-examples) or [run them locally](#run-the-demos-locally) without any model downloads.
+**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link). You need the three files below for a new clip. If you only want to explore a match, [open the four replays](https://soccer4d.github.io/#interactive-examples) or [run them locally](#run-the-demos-locally) without any model downloads.
 
-| Get from the project maintainers | Save under the repository root |
+| Soccer4D file | Save under the repository root |
 | --- | --- |
-| Joint model for detection, player meshes and ball height | `weights/soccer_yolo_unified.pt` |
-| Player mesh and kit template | `assets/appearance/smplx_pbr_mesh.bin` and `assets/appearance/kit_template.png` |
+| [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — joint model for detection, player meshes and ball height | `weights/soccer_yolo_unified.pt` |
+| [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — player PBR mesh | `assets/appearance/smplx_pbr_mesh.bin` |
+| [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — base player kit template | `assets/appearance/kit_template.png` |
 
 Create the folders below, then place the three files at the paths above.
 
@@ -208,7 +209,7 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>Render both Blender versions</summary>
 
-Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face textures from pack 03](docs/ASSETS.md#player-appearance). Download the World Cup boards and stands from the website repository below, or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
+Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face texture library](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) placed under `assets/appearance/face_library/` (see [Player appearance](docs/ASSETS.md#player-appearance)). Download the World Cup boards and stands from the website repository below, grab the optional [Champions League board](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) (`assets/stadium/ucl_led_v21.png`), or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
 
 ```bash
 mkdir -p assets/stadium

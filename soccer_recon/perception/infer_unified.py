@@ -90,7 +90,7 @@ from soccer_recon.perception.ball_height_head import (
 )
 from soccer_recon.perception.data.dataset import _letterbox_affine_params, _warp_image_isotropic
 from soccer_recon.perception.geometry import make_assumed_K, scale_K_affine
-from soccer_recon.perception.model import BALL_CLASS_ID, CLASS_NAMES, SoccerYolo
+from soccer_recon.perception.model import BALL_CLASS_ID, CLASS_NAMES, SoccerYolo, load_soccer_yolo_state_dict
 from soccer_recon.calibration.pnlcalib_wrapper import classify_legacy_camera_record, format_compact_camera
 
 DEFAULT_UNIFIED_CKPT = WORKSPACE_DIR / "weights/soccer_yolo_unified.pt"
@@ -248,9 +248,7 @@ class UnifiedSoccerEngine:
             verbose=False,
         )
         sd = ck.get("ema") or ck.get("model") or ck
-        if not self.enable_mesh:
-            sd = {k: v for k, v in sd.items() if not k.startswith("mesh_head.")}
-        self.model.load_state_dict(sd, strict=True)
+        load_soccer_yolo_state_dict(self.model, sd)
         self.model = self.model.to(self.device).eval()
         for p in self.model.parameters():
             p.requires_grad_(False)

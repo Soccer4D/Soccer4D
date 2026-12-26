@@ -48,7 +48,7 @@ from soccer_recon.perception.data.dataset import (
 )
 from soccer_recon.perception.evaluate import evaluate_soccer_yolo
 from soccer_recon.perception.losses import SoccerDetectionLoss, SoccerMeshLoss
-from soccer_recon.perception.model import DEFAULT_YOLO11X_PT, SoccerYolo
+from soccer_recon.perception.model import DEFAULT_YOLO11X_PT, SoccerYolo, load_soccer_yolo_state_dict
 
 
 def _seed_everything(seed: int) -> None:
@@ -346,10 +346,10 @@ def main(argv: Optional[List[str]] = None) -> None:
         last_pt = args.run_dir / "last.pt"
         if args.resume and last_pt.is_file():
             ck = torch.load(str(last_pt), map_location="cpu", weights_only=False)
-            raw_model.load_state_dict(ck["model"], strict=True)
+            load_soccer_yolo_state_dict(raw_model, ck["model"])
             optimizer.load_state_dict(ck["optimizer"])
             if ema is not None and "ema" in ck:
-                ema.ema.load_state_dict(ck["ema"], strict=True)
+                load_soccer_yolo_state_dict(ema.ema, ck["ema"])
                 ema.updates = int(ck.get("ema_updates", 0))
             start_epoch = int(ck["epoch"]) + 1
             global_step = int(ck.get("global_step", 0))
