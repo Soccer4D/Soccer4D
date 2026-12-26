@@ -1,6 +1,6 @@
 # Model weights and media
 
-All assets needed to reconstruct new clips and render WebGL/Blender replays are available from public sources below. File paths are relative to the repository root. Project-owned release files are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link), while third-party models come from their official upstream releases.
+Paths are relative to the repository root. Download model weights from the sources below. The base kit is included, and the player mesh is generated locally.
 
 The four public interactive examples are available in the [website repository](https://github.com/Soccer4D/soccer4d.github.io) with their media and run without inference weights.
 
@@ -8,15 +8,14 @@ The four public interactive examples are available in the [website repository](h
 
 | Need | Asset | Public source | Local path |
 | --- | --- | --- | --- |
-| **Required** (reconstruction) | Unified detector, mesh & ball-height model | Google Drive (`required/`) — [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) | `weights/soccer_yolo_unified.pt` |
-| **Required** (reconstruction) | Player PBR mesh | Google Drive (`required/`) — [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) | `assets/appearance/smplx_pbr_mesh.bin` |
-| **Required** (reconstruction) | Base player kit template | Google Drive (`required/`) — [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) | `assets/appearance/kit_template.png` |
+| **Required** (reconstruction) | Unified detector, mesh & ball-height model | [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) | `weights/soccer_yolo_unified.pt` |
+| **Required** (reconstruction) | Player mesh | [Build locally](#player-appearance) | `assets/appearance/smplx_pbr_mesh.bin` |
+| **Included** (reconstruction) | Unbranded kit | [Base template](../web_template/kit_template.png) | `web_template/kit_template.png` |
 | **Required** (reconstruction) | Single-view pitch calibration weights | [PnLCalib v1.0.0](https://github.com/mguti97/PnLCalib/releases/tag/v1.0.0) — [SV_kp](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_kp), [SV_lines](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_lines) | `weights/pnlcalib/SV_kp`, `weights/pnlcalib/SV_lines` |
 | **Required** (reconstruction) | Neutral SMPL-X body model (NPZ) | [SMPL-X](https://smpl-x.is.tue.mpg.de/download.php) (registration required) | `assets/smplx/SMPLX_NEUTRAL.npz` |
 | **Recommended** (reconstruction) | Canonical mean pose & shape parameters | [OpenMMLab](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz) | `assets/smpl_mean_params.npz` |
-| **Optional** (Blender appearance) | Real-photo UV face library (`p1.jpg`–`p25.jpg`) | Google Drive (`optional_blender/`) — [face_library/](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) | `assets/appearance/face_library/` |
 | **Optional** (Blender World Cup theme) | Lusail LED board & stadium stands | [Website repo](https://github.com/Soccer4D/soccer4d.github.io) (`curl` below) | `assets/stadium/lusail_led_v21.png`, `assets/stadium/wc2022_crowd_stands.png` |
-| **Optional** (Blender UCL theme) | Champions League LED board | Google Drive (`optional_blender/`) — [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) | `assets/stadium/ucl_led_v21.png` |
+| **Optional** (Blender UCL theme) | Champions League LED board | [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) | `assets/stadium/ucl_led_v21.png` |
 | **Optional** (2D pose comparison) | Ultralytics YOLO11l-pose | [Hugging Face](https://huggingface.co/Ultralytics/YOLO11/resolve/main/yolo11l-pose.pt) | `weights/yolo11l-pose.pt` |
 
 For step-by-step setup commands, see the [README download instructions](../README.md#2-download-the-reconstruction-assets) or the [Chinese version](../README.zh-CN.md#2-下载重建资源).
@@ -30,9 +29,21 @@ For step-by-step setup commands, see the [README download instructions](../READM
 
 ## Player appearance
 
-The standard export reads [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) and [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) under `assets/appearance/`. The UV mesh in a finished website replay has a different layout.
+The default WebGL replay uses a clothed player built on your machine. Sign in to [SMPL-X](https://smpl-x.is.tue.mpg.de/download.php), accept the applicable [model license](https://smpl-x.is.tue.mpg.de/modellicense.html) and save the neutral NPZ file as `assets/smplx/SMPLX_NEUTRAL.npz`. From the repository root, run the following command.
 
-The optional [appearance upgrade](../scripts/upgrade_appearance.py) also reads `assets/appearance/face_library/p*.jpg`, available from the [face_library Google Drive folder](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link). It builds `smplx_uv_mesh.bin` automatically from `assets/appearance/smplx_pbr_mesh.bin` and `assets/smplx/SMPLX_NEUTRAL.npz`, so no separate UV mesh download is required. A fresh reconstruction does not require the face library.
+```bash
+python scripts/build_player_mesh.py
+```
+
+[The builder](../scripts/build_player_mesh.py) maps the neutral body to the replay’s 22 animated joints and assigns separate material regions to the shirt, shorts, socks and boots. It writes `assets/appearance/smplx_pbr_mesh.bin` locally. Use `--force` only to replace a mesh you no longer need. Keep the model and generated meshes out of Git. Check the applicable terms before sharing exported assets.
+
+### Customize a player
+
+- **Team colors.** Set `shirt_rgb`, `stripe_rgb`, `shorts_rgb`, `socks_rgb` and `stripe_style` in the reconstruction plan’s `kits` entries. The [kit painter](../soccer_recon/reconstruction/stage_reconstruct.py) draws the front, back, sleeves, shorts and socks on the [1024 × 1024 template](../web_template/kit_template.png). For a custom base, keep the panel layout and save your file as `assets/appearance/kit_template.png`. The painter replaces the team-color panels during export.
+- **Mesh and fabric.** Follow [the Blender preparation steps](BLENDER_RENDERING.md#prepare-the-blender-input) on a copy of the replay. The [appearance script](../soccer_recon/appearance/upgrade_appearance.py) refines the hands and clothing, builds a separate [UV atlas](../soccer_recon/appearance/uv_atlas_builder.py) and [draws kit details](../soccer_recon/appearance/kit_uv_1024.py). It verifies that the player animation, camera data and ball trajectory stay unchanged.
+- **Optional references.** The upgrade uses generated textures by default. For portraits you have permission to use, pass `--face-lib-dir PATH` with 1024 × 1024 anatomical UV textures named `p1.jpg`, `p2.jpg` and so on. Each texture must match the atlas layout. For the `wc2022` away kit, `--reference-kit-dir PATH` accepts a front-and-back jersey sheet named `fra_2022_home_jersey.jpg`. Use `--no-broadcast-sample` to retain the player colors in the replay instead of sampling the video.
+
+The website shows customized appearances. The default export uses generic faces and kits, so its appearance will differ.
 
 ## Optional 2D pose model
 
@@ -66,8 +77,7 @@ These SHA-256 values identify the standalone release files and the reference ups
 7ea78fa76aaf94976a8eca428d6e3c59697a93430cba1a4603e20284b61f5113  weights/pnlcalib/SV_kp
 d72f4ed71734a2e3df9fa084f666e9b8adaef21bf69bac8952d6d3f970ff7455  weights/pnlcalib/SV_lines
 376021446ddc86e99acacd795182bbef903e61d33b76b9d8b359c2b0865bd992  assets/smplx/SMPLX_NEUTRAL.npz
-a47c81b03904db89ba95ce995df389bfe3aab4a1a1758976fac2c53ae6348030  assets/appearance/smplx_pbr_mesh.bin
-ed5abca400c4a75bc73f6ce910cb9baf2872ab3d97787375a4e566612f364c43  assets/appearance/kit_template.png
+3305081683ab20bdfacdd9d11b72a9fd91baf1884e468be2533bd74cdc270456  web_template/kit_template.png
 6fd6dd687800da946d0a0492383f973b92ec20f166a0b829775882868c35fcdd  assets/smpl_mean_params.npz
 61921abe1f2ed930bf28328a16b3162278cdb239a1e8280b6ac827119f13cee0  weights/yolo11l-pose.pt
 52b80bff86685bebce383b89d69a00907e3bdee21f7d8cc00b18d9c25923c6da  assets/stadium/lusail_led_v21.png

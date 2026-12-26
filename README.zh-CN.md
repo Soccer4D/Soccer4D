@@ -23,7 +23,7 @@
 
 从自己的比赛视频中选取一次传球或射门，重建几秒钟的三维回放。请选用球场标线清晰、没有切换机位的连续镜头。
 
-开始前，请先确认能获取[三项项目文件](#2-下载重建资源)，并在 [SMPL-X 官网](https://smpl-x.is.tue.mpg.de/download.php)注册账号。
+开始前，请先在 [SMPL-X 官网](https://smpl-x.is.tue.mpg.de/download.php)注册账号。下载和使用人体模型时，请遵守[模型许可](https://smpl-x.is.tue.mpg.de/modellicense.html)。
 
 ### 1. 安装运行环境
 
@@ -44,19 +44,13 @@ python -m playwright install chromium
 
 ### 2. 下载重建资源
 
-**下载以下三个 Soccer4D 项目文件。** 所有项目发布素材均托管在 [Soccer4D Google Drive 目录](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link)（以下三个必需文件位于 `required/` 子目录中）。先创建目标目录，再将下表中的三个文件下载并放到对应路径。
+**下载感知模型。** 创建以下目录，把 [Soccer4D 联合模型](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) 保存为 `weights/soccer_yolo_unified.pt`。
 
 ```bash
-mkdir -p weights assets/appearance
+mkdir -p weights/pnlcalib assets/smplx
 ```
 
-| Soccer4D 文件 | 放置路径（相对仓库根目录） |
-| --- | --- |
-| [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — 检测、人体网格和球高联合模型 | `weights/soccer_yolo_unified.pt` |
-| [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — 球员 PBR 网格 | `assets/appearance/smplx_pbr_mesh.bin` |
-| [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — 基础球衣模板 | `assets/appearance/kit_template.png` |
-
-**其余资源从官方渠道获取。** 下方命令可直接下载两份单机位标定权重和建议使用的平均参数。SMPL-X 人体模型需要单独登录官网下载。
+**从官方渠道获取其他资源。** 登录下表中的 SMPL-X 官网，下载中性人体模型并解压到指定位置。下方命令会下载标定权重和平均参数。
 
 | 来源 | 下载内容 | 放置位置 |
 | --- | --- | --- |
@@ -65,12 +59,17 @@ mkdir -p weights assets/appearance
 | [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [平均姿态与体形参数](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz)（建议下载） | `assets/smpl_mean_params.npz` |
 
 ```bash
-mkdir -p weights/pnlcalib assets/smplx
 PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
 curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
 curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines
 curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz \
   -o assets/smpl_mean_params.npz
+```
+
+**生成基础球员。** 在仓库根目录运行一次以下命令。脚本读取本地的 `SMPLX_NEUTRAL.npz`，生成 `assets/appearance/smplx_pbr_mesh.bin`。仓库已包含[无品牌球衣模板](web_template/kit_template.png)，默认回放无需人脸或球衣照片。
+
+```bash
+python scripts/build_player_mesh.py
 ```
 
 <details>
@@ -80,7 +79,7 @@ curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/s
 
 ```bash
 for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
-            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/{smplx_pbr_mesh.bin,kit_template.png}
+            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/smplx_pbr_mesh.bin web_template/kit_template.png
 do
   test -s "$file" || echo "Missing or empty: $file"
 done
@@ -88,7 +87,7 @@ done
 
 </details>
 
-完整的公开资源下载清单见 [docs/ASSETS.md](docs/ASSETS.md#public-download-checklist)，其中也包含可选的 [Blender 渲染素材](#渲染回放)（`face_library/` 与球场贴图）以及用于姿态对比的[可选 2D 姿态模型](docs/ASSETS.md#optional-2d-pose-model)。通用 YOLO 权重无法替代 Soccer4D 联合模型。只有训练或评测时才需要准备[训练数据集](docs/DATASETS.md)。
+详见[资源清单](docs/ASSETS.md#public-download-checklist)和[球员与球衣外观](docs/ASSETS.md#player-appearance)。通用 YOLO 权重无法替代 Soccer4D 联合模型。仅训练或评测时需要[训练数据集](docs/DATASETS.md)。
 
 ### 3. 在 Chat 中重建（推荐）
 
@@ -164,7 +163,7 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>渲染两个 Blender 版本</summary>
 
-安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需要另备 [03 包中的人脸贴图库](docs/ASSETS.md#player-appearance)（**外部下载链接待补充**）。世界杯主题的广告牌和看台可直接从官网仓库下载。如果已有 04 包，可按[球场素材说明](docs/ASSETS.md#stadium-textures)解压，跳过这两次下载。
+安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并在回放副本上生成球员网格和贴图。默认使用程序绘制的球衣，想自定义外观可参考[球员与球衣外观](docs/ASSETS.md#player-appearance)。以下命令同时下载广告牌和看台贴图。
 
 ```bash
 mkdir -p assets/stadium
