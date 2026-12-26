@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="108" height="32" viewBox="0 0 108 32" role="img" aria-label="项目视频">
+<rect x=".5" y=".5" width="107" height="31" rx="7" fill="#0c2427" stroke="#325054"/>
+<g transform="translate(11 6)" color="#72e6d8" stroke="currentColor" fill="none" stroke-width="1.55" stroke-linejoin="round" stroke-linecap="round"><rect x="1.5" y="4.5" width="11.5" height="11" rx="2.2"/><path d="m13 8 5-3v10l-5-3Z"/></g>
+<text x="66.5" y="21" text-anchor="middle" font-family="Arial, Microsoft YaHei, sans-serif" fill="#f4fbf9" font-size="14" font-weight="600">项目视频</text>
+</svg>

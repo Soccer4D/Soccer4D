@@ -1,15 +1,14 @@
-<h1 align="center">Soccer4D</h1>
+<h1 align="center"><img src="demo/mark.svg" alt="" width="32" height="32" align="absmiddle"> &nbsp;Soccer4D</h1>
 <p align="center"><strong>融合专项感知与视觉语言推理的单目足球比赛重建</strong></p>
 <p align="center">
-  <a href="https://soccer4d.github.io/">项目主页</a> ·
-  <a href="https://soccer4d.github.io/#video">项目视频</a> ·
-  <a href="https://soccer4d.github.io/#interactive-examples">交互演示</a> ·
-  <a href="https://soccer4d.github.io/#abstract">论文摘要</a> ·
-  <a href=".agents/skills/soccer-3d-reconstruction/SKILL.md">重建 Skill</a> ·
-  <a href="README.md">English</a>
+  <a href="https://soccer4d.github.io/"><img src="docs/media/site-zh.svg" alt="项目主页" height="32" width="108" align="middle"></a>
+  <a href="https://soccer4d.github.io/#interactive-examples"><img src="docs/media/play-zh.svg" alt="交互演示" height="32" width="108" align="middle"></a>
+  <a href="https://soccer4d.github.io/#video"><img src="docs/media/video-zh.svg" alt="项目视频" height="32" width="108" align="middle"></a>
+  <a href="https://soccer4d.github.io/#abstract"><img src="docs/media/summary-zh.svg" alt="论文摘要" height="32" width="108" align="middle"></a>
+  &nbsp; <a href="README.md">English</a>
 </p>
 
-**Soccer4D 从单机位足球转播中重建随时间变化的三维场景。** 足球轨迹、球员位置和身体姿态都在同一个球场坐标系中。你可以在射门瞬间暂停，把视角转到射门球员身后，查看足球和触球脚的相对位置。切换视角时，原片和三维场景始终停在同一帧。
+**Soccer4D 将单机位足球转播重建为可自由切换视角的三维回放。** 在射门瞬间暂停，把镜头转到球员身后，就能看清足球与触球脚的相对位置。换个角度看，球路、球员位置和身体姿态依然与原片逐帧同步。
 
 <p align="center">
   <a href="https://soccer4d.github.io/#video">
@@ -17,44 +16,30 @@
   </a>
 </p>
 
-**直接在浏览器里试试。** 打开[凌空抽射的第 114 帧](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples)，逐帧查看触球过程，再拖动三维视角观察球员间距。你也可以查看[三维人体网格](https://soccer4d.github.io/#motion)，或拖动[球高曲线](https://soccer4d.github.io/#trajectory)，查看一次快速反击中的高空传球。支持 WebGL2 的浏览器可以直接体验全部四段演示，无需安装模型。
+<p align="center"><a href="#快速开始">快速开始</a> &nbsp;·&nbsp; <a href="#渲染回放">渲染回放</a> &nbsp;·&nbsp; <a href="#-基准评测">基准评测</a> &nbsp;·&nbsp; <a href="#使用文档">使用文档</a></p>
 
-## 如何重建一次攻防
+## 快速开始
 
-**球员到底有没有碰到球？** 在论文展示的 50 fps 片段中，球在第 062 帧离脚，到第 096 帧时与另一名球员的身体在画面中重叠。结合前后帧可以判断，这里没有发生触球。下一次触球是第 104 帧的左脚凌空抽射。这 0.84 秒对应一段连续飞行。如果在第 096 帧把球路拆开，就会凭空多出一次运动变化。
+从自己的比赛视频中选取一次传球或射门，重建几秒钟的三维回放。请选用球场标线清晰、没有切换机位的连续镜头。
 
-1. **标定相机。** 利用球场标线建立图像像素与场地位置的对应关系。短时间内缺少有效标定时，利用背景特征跟踪补齐。
-2. **估计球员与足球的状态。** 共享网络检测画面中的人和球，估计球员的 SMPL-X 人体网格并预测球高。跟踪模块将各帧的观测连成轨迹。
-3. **判断触球并求解运动。** 视觉语言模型（VLM）结合原画、局部特写和运动线索，判断触球与弹地时刻。系统对满足条件的飞行和滚动区间做物理拟合，再结合图像轨迹与球高估计求解完整球路，并用可信的触球位置修正击球腿姿态。
-4. **渲染并复核。** 智能体对比转播原画、投影骨架和原机位 WebGL 渲染，重新检查有歧义的触球、遮挡和球员身份变化，再从另一视角核对修正后的动作。
-
-即使原机位画面高度吻合，纵深仍可能有误。相机俯角较小时，球高的一点偏差就可能使估计位置偏移数米。用导出的轨迹做分析前，请检查遮挡区间和深度告警。
-
-## 选择使用方式
-
-| 目标 | 需要准备 |
-| --- | --- |
-| [在线体验四段比赛](https://soccer4d.github.io/#interactive-examples) | 支持 WebGL2 的浏览器，无需安装或 API 密钥。 |
-| [重建自己的视频](#重建自己的视频) | [三个项目文件和上游模型](#2-下载重建资源)，以及支持看图的智能体或模型 API。 |
-| [复现已保存的重建结果](#复现已保存的重建结果) | 复现包及其对应的原始帧，无需重新调用模型。 |
-| [在本地运行演示](#在本地运行演示) | [网站仓库](https://github.com/Soccer4D/soccer4d.github.io)（含主页四段比赛，无需推理权重）。 |
-
-## 重建自己的视频
-
-选择一段球场标线清晰、没有切换机位的连续镜头。第一次建议截取传球或射门前后的几秒，保留原始帧率，每次使用新的输出目录。
+开始前，请先确认能获取[三项项目文件](#2-下载重建资源)，并在 [SMPL-X 官网](https://smpl-x.is.tue.mpg.de/download.php)注册账号。
 
 ### 1. 安装运行环境
 
-示例使用 Linux、Bash 和 Python 3.10。克隆后，后续命令均在仓库根目录运行。推理默认使用 `cuda:0`。请选用与显卡和驱动兼容的 PyTorch 和 torchvision。视觉复核需要支持 WebGL2 的 Chromium，导出视频还需要 FFmpeg。
+以下配置已在 Linux x86-64、Python 3.10 和支持 CUDA 12.1 的 NVIDIA 驱动上验证。请先安装 Git、Conda 和 curl，在 Bash 中运行以下命令。其他显卡或驱动请按 [PyTorch 安装指南](https://pytorch.org/get-started/locally/)选择匹配的版本。
 
 ```bash
 git clone https://github.com/Soccer4D/Soccer4D.git
 cd Soccer4D
 conda create -n soccer4d python=3.10 -y
 conda activate soccer4d
-python -m pip install -e ".[review]"
+python -m pip install -e ".[review]" torch==2.4.0 torchvision==0.19.0
+python -m pip check
+python -c "import torch, torchvision; print(torch.__version__, torchvision.__version__); assert torch.cuda.is_available(), 'CUDA unavailable'"
 python -m playwright install chromium
 ```
+
+后续命令均在仓库根目录运行。推理默认使用 `cuda:0`，视觉复核需要支持 WebGL2 的 Chromium。导出 MP4 还需安装带 `libx264` 的 FFmpeg。
 
 ### 2. 下载重建资源
 
@@ -106,13 +91,20 @@ done
 
 ### 3. 在 Chat 中重建（推荐）
 
-在 Codex 或 Antigravity 中打开克隆好的仓库，选择能看图并在上述环境里执行命令的智能体。替换下面四个占位符后，在对话中发送这段话。如果智能体没有找到工作区 Skill，可以让它直接读取 [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md)。
+打开项目仓库，选择能查看图像并执行命令的智能体。填入视频路径、起始帧、结束帧和原始帧率后，发送以下提示词。
 
 > 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。逐窗对比原画、预测骨架与原机位渲染，完成两轮视觉复核，保存复现包并启动本地网页预览。
 
 起止帧都包含在内。视频从第 0 帧计数。使用图片目录时，请填写文件名里的帧号。例如，25 fps 视频的第 0–99 帧一共是 4 秒。
 
+如果智能体没有自动找到 Skill，可以让它读取当前仓库的 [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md)。
+
+<details>
+<summary>智能体如何逐窗复核</summary>
+
 智能体先按约 4.5 秒一段规划，相邻片段重叠 1 秒。视觉复核另按每窗最多 60 帧进行。球的局部特写覆盖每一帧。全幅对比每窗先选最多 8 帧，若漏掉短暂出现的球员，系统会自动补帧。复核时也可以要求补看细节。若一轮没有改动，复核可能提前结束。实际轮数以 `review_run.json` 为准，证据格式见[复核说明](.agents/skills/soccer-3d-reconstruction/visual-review.md)。
+
+</details>
 
 <details>
 <summary>也可以通过视觉模型 API 运行</summary>
@@ -139,7 +131,12 @@ python scripts/api_reconstruct.py \
 
 ### 4. 检查重建结果
 
-Chat 流程会启动本地预览。重新打开时，将服务目录指向智能体给出的复核版 `web/` 目录。上面的 API 示例可以执行以下命令，然后打开[本机预览](http://127.0.0.1:8739/)。
+重建完成后，智能体会打开预览。对照原片与渲染画面，旋转视角检查脚与球的接触位置。
+
+<details>
+<summary>重新打开回放并检查导出文件</summary>
+
+重新打开时，将服务目录指向智能体给出的复核版 `web/` 目录。上面的 API 示例可以执行以下命令，然后打开[本机预览](http://127.0.0.1:8739/)。
 
 ```bash
 python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
@@ -153,27 +150,7 @@ python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
 | `web/scene.glb` | 用 glTF 查看器打开动画。导出相机采用针孔模型。 |
 | `review_bundle/` | 复现时需要用到，请连同原始帧和代码版本一起保留。 |
 
-## 复现已保存的重建结果
-
-对于上面的 API 视频示例，请保留 `outputs/clip/raw_jsons/` 中提取的源帧。对于图片输入，请保留带编号的原始文件，工作目录里可能只有指向它们的符号链接。压缩过的网页预览图无法通过原帧校验。环境装好后，将 `--images-dir` 指向对应的源帧目录，确保 `outputs/replay/` 和同级的 `outputs/replay_initial/` 均未被占用。以下命令直接恢复已保存的拟合结果，无需调用视觉模型。
-
-```bash
-python scripts/visual_review.py \
-  --review-bundle outputs/clip/review_bundle \
-  --images-dir outputs/clip/raw_jsons \
-  --work-dir outputs/replay
-```
-
-查看 `outputs/replay/review_run.json`，确认 `different_files` 为空，且 `checked_files` 覆盖了预期的导出文件。重新拟合和更新球场的方法见[复现指南](docs/VISUAL_REVIEW.md)。
-
-## 在本地运行演示
-
-[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)包含项目主页四段比赛的静态页面和演示素材。克隆后通过 HTTP 启动，打开[本机网页](http://127.0.0.1:8765/)。只需 Git、Python 3 和支持 WebGL2 的浏览器。
-
-```bash
-git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-site
-python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
-```
+</details>
 
 ## 渲染回放
 
@@ -186,16 +163,10 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>渲染两个 Blender 版本</summary>
 
-安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图（脚本会自动基于 `smplx_pbr_mesh.bin` 和 `SMPLX_NEUTRAL.npz` 生成 `smplx_uv_mesh.bin`）。先从公开渠道下载以下可选的 Blender 素材：
-
-| 来源 | 下载内容 | 放置位置 |
-| --- | --- | --- |
-| Google Drive（`optional_blender/`） | [face_library/](https://drive.google.com/drive/folders/1_9R3KKO8AdyLFUKFnuih1KCui8lvDXTH?usp=drive_link) — 25 张 UV 人脸贴图（`p1.jpg`–`p25.jpg`） | `assets/appearance/face_library/` |
-| Google Drive（`optional_blender/`） | [ucl_led_v21.png](https://drive.google.com/file/d/1eek-PKUuoXLkK7xG6z_CRKpiQntp6uou/view?usp=drive_link) — 欧冠主题广告牌（用于 `ucl25` 主题） | `assets/stadium/ucl_led_v21.png` |
-| 官网仓库（下方 `curl` 下载） | 世界杯主题广告牌与看台贴图 | `assets/stadium/lusail_led_v21.png` 和 `assets/stadium/wc2022_crowd_stands.png` |
+安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需要另备 [03 包中的人脸贴图库](docs/ASSETS.md#player-appearance)（**外部下载链接待补充**）。世界杯主题的广告牌和看台可直接从官网仓库下载。如果已有 04 包，可按[球场素材说明](docs/ASSETS.md#stadium-textures)解压，跳过这两次下载。
 
 ```bash
-mkdir -p assets/appearance/face_library assets/stadium
+mkdir -p assets/stadium
 STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
 curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
 curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
@@ -223,7 +194,98 @@ python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentat
 
 </details>
 
-## 开发与许可
+## 📊 基准评测
+
+检测结果按 AP / AR（%）排列。**粗体**表示单项最优，含并列结果。破折号（—）表示未报告。
+
+<table>
+  <thead>
+    <tr>
+      <th rowspan="2" align="left">模型</th>
+      <th colspan="2">⚽ 足球检测<br>AP<sub>50</sub> / AR<sub>50</sub>@3 ↑</th>
+      <th colspan="3">🏃 人员检测<br>AP<sub>50</sub> / AR<sub>50</sub>@100 ↑</th>
+      <th rowspan="2">FPS&nbsp;↑</th>
+    </tr>
+    <tr><th nowrap>SoccerNet-v3D</th><th nowrap>GSR-2025</th><th nowrap>SoccerNet-v3</th><th nowrap>WorldPose</th><th nowrap>GSR-2025</th></tr>
+  </thead>
+  <tbody>
+    <tr><th colspan="7" align="left">通用检测模型 · COCO 零样本</th></tr>
+    <tr><td align="left" nowrap>YOLOv8x</td><td align="center">22.2&#8239;/&#8239;44.7</td><td align="center">29.2&#8239;/&#8239;48.4</td><td align="center">87.6&#8239;/&#8239;94.7</td><td align="center">94.1&#8239;/&#8239;97.6</td><td align="center">89.3&#8239;/&#8239;93.9</td><td align="center">83.8</td></tr>
+    <tr><td align="left" nowrap>YOLO11x</td><td align="center">17.5&#8239;/&#8239;42.5</td><td align="center">31.0&#8239;/&#8239;49.3</td><td align="center">86.7&#8239;/&#8239;94.9</td><td align="center">93.8&#8239;/&#8239;97.8</td><td align="center">89.8&#8239;/&#8239;94.4</td><td align="center">82.8</td></tr>
+    <tr><td align="left" nowrap>YOLO26x</td><td align="center">34.8&#8239;/&#8239;53.4</td><td align="center">35.1&#8239;/&#8239;52.7</td><td align="center">86.0&#8239;/&#8239;94.9</td><td align="center">94.3&#8239;/&#8239;97.9</td><td align="center">90.3&#8239;/&#8239;<strong>94.5</strong></td><td align="center">89.6</td></tr>
+    <tr><td align="left" nowrap>RT-DETR-X</td><td align="center">31.2&#8239;/&#8239;45.1</td><td align="center">22.7&#8239;/&#8239;40.7</td><td align="center">87.8&#8239;/&#8239;<strong>96.0</strong></td><td align="center">92.0&#8239;/&#8239;96.5</td><td align="center">87.5&#8239;/&#8239;92.4</td><td align="center"><strong>178.4</strong></td></tr>
+    <tr><th colspan="7" align="left">足球专项模型</th></tr>
+    <tr><td align="left" nowrap>YOLO-SN-Ball</td><td align="center">59.2&#8239;/&#8239;70.5</td><td align="center">36.5&#8239;/&#8239;53.6</td><td align="center">—</td><td align="center">—</td><td align="center">—</td><td align="center">119.2</td></tr>
+    <tr><td align="left" nowrap>YOLO-SN-Ball-Opt</td><td align="center"><strong>83.7</strong>&#8239;/&#8239;<strong>90.9</strong></td><td align="center"><strong>38.8</strong>&#8239;/&#8239;56.2</td><td align="center">—</td><td align="center">—</td><td align="center">—</td><td align="center">116.9</td></tr>
+    <tr><td align="left" nowrap>SoccerMaster</td><td align="center">—</td><td align="center">—</td><td align="center">78.9&#8239;/&#8239;87.2</td><td align="center">93.5&#8239;/&#8239;97.8</td><td align="center"><strong>92.2</strong>&#8239;/&#8239;94.2</td><td align="center">36.2</td></tr>
+    <tr><th colspan="7" align="left">统一感知模型</th></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">68.5&#8239;/&#8239;83.6</td><td align="center">31.8&#8239;/&#8239;<strong>56.7</strong></td><td align="center"><strong>94.0</strong>&#8239;/&#8239;<strong>96.0</strong></td><td align="center"><strong>96.7</strong>&#8239;/&#8239;<strong>98.6</strong></td><td align="center">90.5&#8239;/&#8239;93.7</td><td align="center">64.0</td></tr>
+  </tbody>
+</table>
+
+推理速度在单张 NVIDIA A800 上测得，各模型的输入分辨率不同（表 2）。
+
+<details>
+<summary><strong>三维球员网格 · WorldPose</strong></summary>
+
+<table>
+  <thead><tr><th align="left">方法</th><th>覆盖率 (%) ↑</th><th>MPJPE (mm) ↓</th><th>PVE (mm) ↓</th><th>骨盆位置误差 (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap>HMR&nbsp;2.0</td><td align="center"><strong>99.3</strong></td><td align="center">79.2</td><td align="center">—</td><td align="center">3.67</td></tr>
+    <tr><td align="left" nowrap>SMPLer-X-B32</td><td align="center"><strong>99.3</strong></td><td align="center">79.9</td><td align="center">98.2</td><td align="center">4.05</td></tr>
+    <tr><td align="left" nowrap>SAT-HMR</td><td align="center">79.0</td><td align="center">120.3</td><td align="center">—</td><td align="center">6.11</td></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">99.2</td><td align="center"><strong>38.9</strong></td><td align="center"><strong>44.2</strong></td><td align="center"><strong>1.44</strong></td></tr>
+  </tbody>
+</table>
+
+评测使用 WorldPose 完整测试集，共 13,141 帧。四种方法中，只有 Soccer4D 使用了 WorldPose 标注训练（表 3）。
+
+</details>
+
+<details>
+<summary><strong>足球高度 · Dual-View Broadcast</strong></summary>
+
+<table>
+  <thead><tr><th align="left">方法</th><th>总体 MAE (m) ↓</th><th>低球 MAE (m) ↓</th><th>高球 MAE (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap>固定球高&nbsp;0.11&nbsp;m</td><td align="center">0.385</td><td align="center"><strong>0.093</strong></td><td align="center">1.562</td></tr>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center"><strong>0.217</strong></td><td align="center">0.128</td><td align="center"><strong>0.574</strong></td></tr>
+    <tr><td align="left" nowrap>Codex</td><td align="center">0.227</td><td align="center">0.119</td><td align="center">0.665</td></tr>
+  </tbody>
+</table>
+
+在一场独立测试比赛的 3,528 个有效帧上，计算轨迹拟合前的平均绝对误差。参考球高超过 0.50 米的 701 帧归为高球，其余为低球。Codex 使用 GPT 6.3 Astra（表 4）。
+
+</details>
+
+<details>
+<summary><strong>三维足球定位 · ISSIA-Soccer</strong></summary>
+
+<table>
+  <thead><tr><th align="left">方法</th><th>覆盖数 ↑</th><th>R@1 m (%) ↑</th><th>平均误差 (m) ↓</th><th>P90 误差 (m) ↓</th></tr></thead>
+  <tbody>
+    <tr><td align="left" nowrap><strong>Soccer4D</strong></td><td align="center">551</td><td align="center">13.7</td><td align="center">3.195</td><td align="center">5.840</td></tr>
+    <tr><td align="left" nowrap>Codex</td><td align="center"><strong>702</strong></td><td align="center">86.8</td><td align="center">0.374</td><td align="center">0.705</td></tr>
+    <tr><td align="left" nowrap>Fit-g</td><td align="center">271</td><td align="center">35.1</td><td align="center">0.349</td><td align="center">0.849</td></tr>
+    <tr><td align="left" nowrap>轨迹融合与复核</td><td align="center"><strong>702</strong></td><td align="center"><strong>90.1</strong></td><td align="center"><strong>0.326</strong></td><td align="center"><strong>0.613</strong></td></tr>
+  </tbody>
+</table>
+
+覆盖数和 1 米召回率基于全部 706 个标注，漏检计为未命中。平均误差和 P90 仅统计四种方法共同覆盖的 265 个标注。Fit-g 和融合流程均使用 Codex（GPT 6.3 Astra）识别的触球与弹地事件（表 5）。
+
+</details>
+
+## 使用文档
+
+| 任务 | 文档 |
+| --- | --- |
+| 准备重建环境 | [工作区 Skill](.agents/skills/soccer-3d-reconstruction/SKILL.md) · [模型与素材](docs/ASSETS.md) |
+| 了解重建流程 | [各阶段与中间文件](docs/GUIDE.md) · [训练数据](docs/DATASETS.md) |
+| 复核和复现结果 | [复核规则](.agents/skills/soccer-3d-reconstruction/visual-review.md) · [复现指南](docs/VISUAL_REVIEW.md) |
+| 导出回放 | [WebGL 与 Blender 渲染](docs/BLENDER_RENDERING.md) |
+
+<details>
+<summary>源码目录与测试</summary>
 
 [流程指南](docs/GUIDE.md)介绍了各阶段和中间文件。[`soccer_recon/`](soccer_recon/) 存放核心实现，[`scripts/`](scripts/) 提供命令行入口，[`tests/`](tests/) 包含回归测试。在前面创建的环境中运行以下命令即可测试。
 
@@ -232,6 +294,8 @@ python -m pip install -e ".[dev]"
 python -m pytest -q -rs tests/
 ```
 
-Soccer4D 原创代码采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及该条款界定的其他主体排除在授权范围之外。其他用户可在遵守许可条款的前提下商用。此前已授予的 MIT 许可仍然有效。
+</details>
 
-[第三方组件](third_party/README.md)按各自的许可证使用，包括 [PnLCalib](third_party/PnLCalib/LICENSE) 和 [ball3d](third_party/ball3d/LICENSE)。模型权重、SMPL-X 数据、贴图和转播画面有各自的使用条款。分发素材或结果前，请查阅[分发范围说明](docs/DATASETS.md#distribution-boundaries)。
+## 许可说明
+
+Soccer4D 原创代码采用 [MITNC-1.0 许可证](LICENSE)。[第三方代码](third_party/README.md)、模型和数据遵循[各自的许可条款](docs/DATASETS.md#distribution-boundaries)。
