@@ -2,6 +2,7 @@
 <p align="center"><strong>Monocular Match Reconstruction via Specialist Perception and Vision-Language Reasoning</strong></p>
 <p align="center">
   <a href="https://soccer4d.github.io/"><img src="docs/media/site.svg" alt="Project page" height="32" width="131" align="middle"></a>
+  <a href="https://soccer4d.github.io/paper/Soccer4D.pdf"><img src="docs/media/paper.svg" alt="Paper (PDF)" height="32" width="131" align="middle"></a>
   <a href="https://soccer4d.github.io/#interactive-examples"><img src="docs/media/play.svg" alt="Interactive demo" height="32" width="157" align="middle"></a>
   <a href="https://soccer4d.github.io/#video"><img src="docs/media/video.svg" alt="Video" height="32" width="85" align="middle"></a>
   <a href="https://soccer4d.github.io/#abstract"><img src="docs/media/summary.svg" alt="Abstract" height="32" width="103" align="middle"></a>

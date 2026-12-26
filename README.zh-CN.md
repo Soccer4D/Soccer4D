@@ -2,6 +2,7 @@
 <p align="center"><strong>融合专项感知与视觉语言推理的单目足球比赛重建</strong></p>
 <p align="center">
   <a href="https://soccer4d.github.io/"><img src="docs/media/site-zh.svg" alt="项目主页" height="32" width="108" align="middle"></a>
+  <a href="https://soccer4d.github.io/paper/Soccer4D.pdf"><img src="docs/media/paper-zh.svg" alt="论文 PDF" height="32" width="108" align="middle"></a>
   <a href="https://soccer4d.github.io/#interactive-examples"><img src="docs/media/play-zh.svg" alt="交互演示" height="32" width="108" align="middle"></a>
   <a href="https://soccer4d.github.io/#video"><img src="docs/media/video-zh.svg" alt="项目视频" height="32" width="108" align="middle"></a>
   <a href="https://soccer4d.github.io/#abstract"><img src="docs/media/summary-zh.svg" alt="论文摘要" height="32" width="108" align="middle"></a>
