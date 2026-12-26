@@ -11,11 +11,7 @@
 
 **Soccer4D 从单机位足球转播中重建随时间变化的三维场景。** 足球轨迹、球员位置和身体姿态都在同一个球场坐标系中。你可以在射门瞬间暂停，把视角转到射门球员身后，查看足球和触球脚的相对位置。切换视角时，原片和三维场景始终停在同一帧。
 
-<p align="center">
-  <a href="https://soccer4d.github.io/#motion"><img width="32%" alt="凌空抽射中的球员姿态" src="https://soccer4d.github.io/replay/lab/pose.jpg"></a>
-  <a href="https://soccer4d.github.io/#trajectory"><img width="32%" alt="足球的三维飞行轨迹" src="https://soccer4d.github.io/replay/lab/flight.jpg"></a>
-  <a href="https://soccer4d.github.io/#interactive-examples"><img width="32%" alt="从球员身后回看比赛" src="https://soccer4d.github.io/replay/lab/orbit.jpg"></a>
-</p>
+/home/duankaiwen/code/Soccer4D/outputs/readme_videos/di_maria_4d_zh_1080p_github.mp4
 
 **直接在浏览器里试试。** 打开[凌空抽射的第 114 帧](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples)，逐帧查看触球过程，再拖动三维视角观察球员间距。你也可以查看[三维人体网格](https://soccer4d.github.io/#motion)，或拖动[球高曲线](https://soccer4d.github.io/#trajectory)，查看一次快速反击中的高空传球。支持 WebGL2 的浏览器可以直接体验全部四段演示，无需安装模型。
 
