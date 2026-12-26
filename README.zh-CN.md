@@ -2,6 +2,7 @@
 <p align="center"><strong>融合专项感知与视觉语言推理的单目足球比赛重建</strong></p>
 <p align="center">
   <a href="https://soccer4d.github.io/">项目主页</a> ·
+  <a href="https://soccer4d.github.io/#video">项目视频</a> ·
   <a href="https://soccer4d.github.io/#interactive-examples">交互演示</a> ·
   <a href="https://soccer4d.github.io/#abstract">论文摘要</a> ·
   <a href=".agents/skills/soccer-3d-reconstruction/SKILL.md">重建 Skill</a> ·
@@ -34,7 +35,7 @@
 | 目标 | 需要准备 |
 | --- | --- |
 | [在线体验四段比赛](https://soccer4d.github.io/#interactive-examples) | 支持 WebGL2 的浏览器，无需安装或 API 密钥。 |
-| [重建自己的视频](#重建自己的视频) | 本仓库代码、01–03 资源包，以及支持看图的智能体或模型 API。 |
+| [重建自己的视频](#重建自己的视频) | [三个项目文件和上游模型](#2-下载重建资源)，以及支持看图的智能体或模型 API。 |
 | [复现已保存的重建结果](#复现已保存的重建结果) | 复现包及其对应的原始帧，无需重新调用模型。 |
 | [在本地运行演示](#在本地运行演示) | 在线四段请使用[网站仓库](https://github.com/Soccer4D/soccer4d.github.io)，另一套六段本地样例使用 05 包。 |
 
@@ -42,19 +43,7 @@
 
 选择一段球场标线清晰、没有切换机位的连续镜头。第一次建议截取传球或射门前后的几秒，保留原始帧率，每次使用新的输出目录。
 
-### 1. 准备资源包
-
-**RC3 资源包的公开下载链接尚未发布。** 如需重建新视频，请向项目维护者获取 **01、02、03** 三个包。运行上面的四段公开演示无需这些资源包。[资源清单](docs/ASSETS.md)列出了文件名、大小和 SHA-256 校验值。
-
-| 资源包 | 内容 | 用途 |
-| --- | --- | --- |
-| `01_weights_perception_calib.tar.gz` | 感知网络和相机标定权重 | 重建新片段 |
-| `02_weights_smplx_body.tar.gz` | SMPL-X 中性人体模型与平均姿态参数 | 重建新片段 |
-| `03_assets_player_appearance.tar.gz` | 人体网格、球衣模板和外观贴图 | 重建新片段 |
-| `04_assets_blender_stadium.tar.gz` | Blender 球场素材 | 可选的离线渲染 |
-| `05_demo_clips_bundle.tar.gz` | 另一套六段本地回放与复核记录 | 可选的本地样例 |
-
-### 2. 安装运行环境
+### 1. 安装运行环境
 
 示例使用 Linux、Bash 和 Python 3.10。克隆后，后续命令均在仓库根目录运行。推理默认使用 `cuda:0`。请选用与显卡和驱动兼容的 PyTorch 和 torchvision。视觉复核需要支持 WebGL2 的 Chromium，导出视频还需要 FFmpeg。
 
@@ -67,12 +56,60 @@ python -m pip install -e ".[review]"
 python -m playwright install chromium
 ```
 
-将 `PACKS` 改为存放压缩包的目录。安装脚本会先按[仓库中的校验值](configs/asset_checksums.txt)核对所有选中的文件，再解压到仓库。脚本不会联网下载。
+### 2. 下载重建资源
+
+**先确认能否取得以下三个项目文件。** 重建新视频需要这三个文件，目前尚无公开下载链接。只想体验效果，可以[直接看四段演示](https://soccer4d.github.io/#interactive-examples)或[在本地运行](#在本地运行演示)，无需下载模型。
+
+| 向项目维护者获取 | 放置路径（相对仓库根目录） |
+| --- | --- |
+| 检测、人体网格和球高联合模型 | `weights/soccer_yolo_unified.pt` |
+| 球员网格和球衣模板 | `assets/appearance/smplx_pbr_mesh.bin` 和 `assets/appearance/kit_template.png` |
+
+先创建目录，再按上表放入文件。
+
+```bash
+mkdir -p weights/pnlcalib assets/smplx assets/appearance
+```
+
+**其余资源从官方渠道获取。** 下方命令可直接下载两份单机位标定权重和建议使用的平均参数。SMPL-X 人体模型需要单独登录官网下载。
+
+| 来源 | 下载内容 | 放置位置 |
+| --- | --- | --- |
+| [PnLCalib](https://github.com/mguti97/PnLCalib#weights) | [SV_kp](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_kp) 和 [SV_lines](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_lines) | `weights/pnlcalib/` |
+| [SMPL-X](https://smpl-x.is.tue.mpg.de/download.php) | 注册登录并按授权条款下载，解压后取中性人体的 **NPZ** 文件 | `assets/smplx/SMPLX_NEUTRAL.npz` |
+| [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [平均姿态与体形参数](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz)（建议下载） | `assets/smpl_mean_params.npz` |
+
+```bash
+PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
+curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
+curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines
+curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz \
+  -o assets/smpl_mean_params.npz
+```
+
+<details>
+<summary>检查六个必需文件，或使用已有的 RC3 资源包</summary>
+
+在仓库根目录运行以下命令，只会列出缺失或为空的文件。要核对具体版本，请比对[单文件 SHA-256 校验值](docs/ASSETS.md#file-checksums)。
+
+```bash
+for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
+            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/{smplx_pbr_mesh.bin,kit_template.png}
+do
+  test -s "$file" || echo "Missing or empty: $file"
+done
+```
+
+如果已按授权取得 RC3 的 01、02、03 包，可以跳过上面的手动下载与放置步骤，直接执行下方命令。脚本会核对[压缩包校验值](configs/asset_checksums.txt)并在本地解压，覆盖同名文件。
 
 ```bash
 PACKS=/path/to/release_packages
 python scripts/setup_assets.py --packages-dir "$PACKS" --only 01_ 02_ 03_
 ```
+
+</details>
+
+[可选的 2D 姿态模型](docs/ASSETS.md#optional-2d-pose-model)用于姿态对比。通用 YOLO 权重无法替代 Soccer4D 联合模型。只有训练或评测时才需要准备[训练数据集](docs/DATASETS.md)。
 
 ### 3. 在 Chat 中重建（推荐）
 
@@ -145,16 +182,17 @@ git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-
 python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
 ```
 
-**05 包中的六段本地样例。** 用 Ctrl+C 停止前一个服务。回到重建仓库根目录，按上文设置 `PACKS`，执行以下命令，再通过同一端口打开[本地样例库](http://127.0.0.1:8765/)。
+**另有六段本地样例（可选）。** 如果你已有 [RC3 的 05 包](docs/ASSETS.md)，用 Ctrl+C 停止前一个服务，回到重建仓库根目录执行以下命令，再打开[本地样例库](http://127.0.0.1:8765/)。
 
 ```bash
+PACKS=/path/to/release_packages
 python scripts/setup_assets.py --packages-dir "$PACKS" --only 05_
 python demo/serve.py 8765 --local
 ```
 
 ## 渲染回放
 
-WebGL、Blender V1 和 Blender 光追共用球员动作、足球轨迹和相机数据。切换渲染方式无需重新重建。录制 WebGL 回放时，请使用复核后的 `web/` 目录。
+WebGL、Blender 标准（`v1`）和 Blender 电影风格（`raytrace`）共用球员动作、足球轨迹和相机数据。切换渲染方式无需重新重建。录制 WebGL 回放时，请使用复核后的 `web/` 目录。
 
 ```bash
 python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip/replay.mp4
@@ -163,11 +201,19 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>渲染两个 Blender 版本</summary>
 
-安装 Blender 4.2 和 FFmpeg，并将 `BLENDER_BIN` 设为 Blender 可执行文件的路径。下面的示例使用 0 号 GPU 和 04 包。先复制一份展示用目录，保留已核验的原始输出。
+安装 Blender 4.2 和 FFmpeg。下例使用 0 号 GPU，并通过[外观升级脚本](scripts/upgrade_appearance.py)准备球员贴图，需要另备 [03 包中的人脸贴图库](docs/ASSETS.md#player-appearance)。世界杯主题的广告牌和看台可直接从官网仓库下载。如果已有 04 包，可按[球场素材说明](docs/ASSETS.md#stadium-textures)解压，跳过这两次下载。
+
+```bash
+mkdir -p assets/stadium
+STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
+curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
+curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
+```
+
+将 `BLENDER_BIN` 设为 Blender 的可执行文件路径。复制一份复核结果用于渲染，以保留原始输出。
 
 ```bash
 export BLENDER_BIN=/path/to/blender
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 04_
 python -c "import shutil; shutil.copytree('outputs/clip/web', 'outputs/presentation/web')"
 python scripts/upgrade_appearance.py --web-dir outputs/presentation/web --theme auto
 ```
