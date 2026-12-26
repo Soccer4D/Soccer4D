@@ -288,7 +288,6 @@ Coverage and recall use all 706 annotations. Missing predictions count as misses
 | --- | --- |
 | Set up a reconstruction | [Workspace Skill](.agents/skills/soccer-3d-reconstruction/SKILL.md) · [Models and assets](docs/ASSETS.md) |
 | Follow the pipeline | [Stages and intermediate files](docs/GUIDE.md) · [Training data](docs/DATASETS.md) |
-| Check or reproduce a result | [Review protocol](.agents/skills/soccer-3d-reconstruction/visual-review.md) · [Reproduction guide](docs/VISUAL_REVIEW.md) |
 | Export a replay | [WebGL and Blender](docs/BLENDER_RENDERING.md) |
 
 <details>

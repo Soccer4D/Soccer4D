@@ -281,7 +281,6 @@ python scripts/render_blender.py --renderer raytrace --web-dir outputs/presentat
 | --- | --- |
 | 准备重建环境 | [工作区 Skill](.agents/skills/soccer-3d-reconstruction/SKILL.md) · [模型与素材](docs/ASSETS.md) |
 | 了解重建流程 | [各阶段与中间文件](docs/GUIDE.md) · [训练数据](docs/DATASETS.md) |
-| 复核和复现结果 | [复核规则](.agents/skills/soccer-3d-reconstruction/visual-review.md) · [复现指南](docs/VISUAL_REVIEW.md) |
 | 导出回放 | [WebGL 与 Blender 渲染](docs/BLENDER_RENDERING.md) |
 
 <details>
