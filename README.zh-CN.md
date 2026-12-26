@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://soccer4d.github.io/#video">
-    <img width="100%" alt="Soccer4D 4D 球场重建与同步回放演示" src="docs/media/di_maria_4d_zh.webp">
+    <img width="100%" alt="点击观看 Soccer4D 1080p 4D 球场重建与同步回放演示视频" src="docs/media/di_maria_4d_cover_zh.jpg">
   </a>
 </p>
 

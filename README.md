@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://soccer4d.github.io/#video">
-    <img width="100%" alt="Soccer4D 4D pitch reconstruction and synced replay demo" src="docs/media/di_maria_4d_en.webp">
+    <img width="100%" alt="Watch the Soccer4D 1080p 4D reconstruction and synced replay video" src="docs/media/di_maria_4d_cover_en.jpg">
   </a>
 </p>
 
