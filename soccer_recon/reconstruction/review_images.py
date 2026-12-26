@@ -15,7 +15,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import cv2
@@ -263,13 +263,8 @@ def _focus(frame, people, used):
     return sorted(people, key=cost)
 
 
-def _pose_tile(source, render, frame, p, kit):
-    cam = frame["camera"]
-    points = _joints(p, cam)
-    rect = _actor_rect(frame["imageSize"], p, 1.55)
-    size = 192
-    shape = (size, size)
-    raw = _crop(source, rect, shape)
+def _skeleton(raw, points, rect):
+    shape = raw.shape[1::-1]
     overlay = (0.72 * raw).astype(np.uint8)
 
     def draw(names, color):
@@ -283,6 +278,17 @@ def _pose_tile(source, render, frame, p, kit):
         draw(["pelvis", side + "Hip", side + "Knee", side + "Ankle", side + "Toe"], color)
         draw(["neck", side + "Shoulder", side + "Elbow", side + "Wrist"], color)
     draw(["pelvis", "neck", "head"], _LABEL)
+    return overlay
+
+
+def _pose_tile(source, render, frame, p, kit):
+    cam = frame["camera"]
+    points = _joints(p, cam)
+    rect = _actor_rect(frame["imageSize"], p, 1.55)
+    size = 192
+    shape = (size, size)
+    raw = _crop(source, rect, shape)
+    overlay = _skeleton(raw, points, rect)
     tile = _pad(size + 46, 3 * size + 48)
     labels = [raw, overlay, _crop(render, rect, shape)]
     for i, image in enumerate(labels):
@@ -317,6 +323,154 @@ def _pose_tile(source, render, frame, p, kit):
     }
 
 
+def _pose_events(frames, plan, fps):
+    """Include both sides of an action, stopping at source gaps and cuts."""
+    from .prompts import pose_events
+
+    events = {}
+    shots = {}
+    for fid, frame in frames.items():
+        if (
+            fid - 1 not in frames
+            or frame.get("cutBefore")
+            or frame.get("shotId") != frames[fid - 1].get("shotId")
+        ):
+            start = fid
+        shots[fid] = start
+
+    def around(sid, fid):
+        if fid in frames:
+            radius = max(1, round(0.08 * fps))
+            for i in range(fid - radius, fid + radius + 1):
+                if shots.get(i) == shots[fid]:
+                    events.setdefault(i, set()).add(sid)
+
+    for sid, actions in plan.get("player_pose_overrides", {}).items():
+        for action in pose_events(actions):
+            around(sid, action.get("event_frame"))
+            if action.get("action", "").startswith(("gk_dive", "gk_save", "gk_catch")):
+                start, end = action.get("start"), action.get("end")
+                if start is not None and end is not None:
+                    for fid in frames:
+                        if start <= fid <= end:
+                            events.setdefault(fid, set()).add(sid)
+    for hit in plan.get("kick_frames", []):
+        sid = hit.get("actor_id") or hit.get("player_id")
+        if sid:
+            around(sid, hit["frame_id"])
+    return events
+
+
+def _dense_subjects(ids, frames, motion, plan, focus, actor_ids, fps):
+    """Keep source identities stable across windows. Never track through a camera cut."""
+    events = _pose_events(frames, plan, fps)
+
+    selected = {}
+    previous = None
+    last = None
+    for fid in ids:
+        f = frames[fid]
+        if last != fid - 1 or f.get("cutBefore") or frames[last].get("shotId") != f.get("shotId"):
+            previous = None
+        last = fid
+        size = f["imageSize"]
+        seen = {}
+        # Include visible detector boxes even when a pose was missing in the export.
+        for p in [*f["players"], *motion[fid]]:
+            sid = _source_id(p)
+            if not sid:
+                continue
+            box = p.get("box")
+            if not box:
+                # An initial track can lose its detector box while the rig is still in view.
+                points = list(_joints(p, f["camera"]).values())
+                if len(points) < 2:
+                    continue
+                box = [*np.min(points, axis=0), *np.max(points, axis=0)]
+            x, y, r, b = box
+            if min(size[0], r) > max(0, x) and min(size[1], b) > max(0, y):
+                seen[sid] = p
+        if not seen:
+            previous = None
+            continue
+        uv = f.get("visualUv") or f.get("reprojection")
+
+        scores = {}
+        for sid, p in seen.items():
+            if not p.get("box"):
+                scores[sid] = -1
+                continue
+            x, y, r, b = p["box"]
+            scale = max(r - x, b - y, 1)
+            score = scale / size[1] + (0.08 if sid == previous else 0)
+            if uv and f["ballObservation"] != "offscreen":
+                distance = math.hypot(max(x - uv[0], 0, uv[0] - r), max(y - uv[1], 0, uv[1] - b))
+                score += max(0, 1 - distance / scale)
+            scores[sid] = score
+
+        forced = set(focus.get(fid, ())) | set(actor_ids or ())
+        targets = (forced | events.get(fid, set())).intersection(seen)
+        best = max(sorted(seen), key=scores.get)
+        if not targets or (not forced and scores[best] >= 0.8):
+            targets.add(best)
+        previous = best
+        selected[fid] = [seen[sid] for sid in sorted(targets)]
+    return selected
+
+
+def _sequence_tile(source, render, frame, p, kit, directions, sizes):
+    """Keep the observed box and the whole projected pose, including boots and raised hands."""
+    sid, fid = _source_id(p), frame["frameId"]
+    size = frame["imageSize"]
+    points = _joints(p, frame["camera"])
+    extents = list(points.values())
+    if p.get("box"):
+        extents.extend([p["box"][:2], p["box"][2:]])
+    corners = np.clip(extents, 0, size)
+    lo, hi = corners.min(axis=0), corners.max(axis=0)
+    span = max(12, float(max(hi - lo)))
+    # Zoom out immediately to cover a new limb, zoom in gradually to avoid box jitter.
+    last, old = sizes.get(sid, (None, 0))
+    if last == fid - 1 and not frame.get("cutBefore"):
+        span = max(span, 0.94 * old)
+    sizes[sid] = fid, span
+    center = (lo + hi) / 2
+    side = math.ceil(max(max(hi - lo), min(1.32 * span, min(size))))
+    rect = [round(v) - side // 2 for v in center] + [side, side]
+    # A square wider than the source height needs padding, not a tighter crop.
+    for axis in range(2):
+        rect[axis] = int(np.clip(rect[axis], 0, max(0, size[axis] - side)))
+    x, y, w, h = rect
+
+    def body(image):
+        crop = image[y : y + h, x : x + w]
+        if crop.shape[:2] != (h, w):
+            crop = cv2.copyMakeBorder(
+                crop, 0, h - crop.shape[0], 0, w - crop.shape[1], cv2.BORDER_CONSTANT, value=_BG
+            )
+        return cv2.resize(crop, (164, 164), interpolation=cv2.INTER_AREA if side > 164 else cv2.INTER_CUBIC)
+
+    head = points.get("head", [center[0], lo[1] + 0.1 * span])
+    close = _rect(size, [head[0], head[1] + 0.04 * span], max(12, 0.52 * span), 104 / 81)
+    raw = body(source)
+    tile = _pad(188, 605)
+    for i, image in enumerate((raw, _skeleton(raw, points, rect), body(render))):
+        tile[24:, i * 167 : i * 167 + 164] = image
+    tile[24:105, 501:] = _crop(source, close, (104, 81))
+    tile[107:, 501:] = _crop(render, close, (104, 81))
+    _text(tile, f"f{fid}   {sid}   {kit}", scale=0.49)
+    angles = directions.get((fid, sid), {})
+    if angles:
+        _text(
+            tile,
+            "   ".join(f"{key} {angles[key]:+.0f}" for key in ("yaw", "elevation", "roll")),
+            (239, 17),
+            0.43,
+            _LIME,
+        )
+    return tile, dict(frame_id=fid, id=sid, kit=kit, crop=rect, head_crop=close, **angles)
+
+
 _GUIDE = {
     "comparison.jpg": "Rows show source and actual WebGL in the original camera. Advertising boards are omitted. Optional bottom strips show the +Y and -Y edges of the turf texture. Check for ghost players, doubled or misaligned lines and seams. Record scene issues with frame IDs in evidence.notes.",
     "pose.jpg": "Each group is source / projected skeleton / WebGL. Anatomical left yellow, right blue. Source edge ticks are native pixel coordinates. joints are model projections, not labels. depth_to_ball_m is positive when the ball is closer to the camera than the pelvis.",
@@ -344,12 +498,32 @@ def _pack_window(
     bounces,
     actor_ids,
     turf_edges,
+    sequence,
+    directions,
+    focus,
 ):
     folder = output / f"window_{window_id:04d}"
     folder.mkdir(parents=True, exist_ok=True)
     size = frames[ids[0]]["imageSize"]
     overview, pose, ball, actors = [], [], [], []
     rows, poses = [], []
+    sequence_rows, page, extra_images = [], [], []
+    sizes = {}
+
+    def flush_page():
+        number = len(extra_images) + 1
+        path = folder / f"pose_sequence_{number:02d}.jpg"
+        _grid(
+            path,
+            f"{number + 4:02d}   SOURCE   /   PROJECTED JOINTS   /   WEBGL     +    HEAD: source above WebGL    |    left yellow, right blue",
+            page,
+            3,
+        )
+        extra_images.append(path)
+        for item in sequence_rows[-len(page) :]:
+            item["page"] = path.name
+        page.clear()
+
     actor_list = {}
     examples = {}
     for fid in ids:
@@ -380,11 +554,24 @@ def _pack_window(
         tile, row = _ball(source, frame, shape)
         rows.append(row)
         ball.append(tile)
-        if fid not in samples:
+        subjects = sequence.get(fid, ()) if sequence is not None else ()
+        if fid not in samples and not subjects:
             continue
         rendered = cv2.imread(str(cache / f"{fid}.jpg"))
         if rendered is None or rendered.shape != source.shape:
             raise ValueError(f"Missing or misaligned WebGL image for frame {fid}")
+        if frame.get("cutBefore"):
+            sizes.clear()
+        for p in subjects:
+            tile, row = _sequence_tile(
+                source, rendered, frame, p, kits.get(p["id"], p.get("team", "unknown")), directions, sizes
+            )
+            page.append(tile)
+            sequence_rows.append(row)
+            if len(page) == 30:
+                flush_page()
+        if fid not in samples:
+            continue
         overview.append(
             _comparison(
                 source, rendered, frame, min(620, max(240, int(1640 * size[0] / size[1] / len(samples))))
@@ -403,6 +590,8 @@ def _pack_window(
             tile, row = _pose_tile(source, rendered, frame, p, kits.get(p["id"], p["team"]))
             pose.append(tile)
             poses.append(row)
+    if page:
+        flush_page()
     images = [folder / k for k in ("comparison.jpg", "pose.jpg", "ball.jpg", "actors.jpg")]
     _grid(images[0], "01   SOURCE    /    WEBGL     +     original camera", overview, 1, strips=turf_edges)
     _grid(
@@ -424,7 +613,15 @@ def _pack_window(
         "fps": fps,
         "frame_range": [ids[0], ids[-1]],
         "sampled_frames": samples,
-        "cuts": [i for i in ids if frames[i].get("cutBefore")],
+        "cuts": [
+            i
+            for i in range(ids[0], ids[-1] + 1)
+            if i in frames
+            and (
+                frames[i].get("cutBefore")
+                or (i - 1 in frames and frames[i].get("shotId") != frames[i - 1].get("shotId"))
+            )
+        ],
         "kicks": [c["frame_id"] for c in contacts if c["frame_id"] in ids],
         "bounces": [i for i in bounces if i in ids],
         "all_contacts": contacts,
@@ -433,6 +630,26 @@ def _pack_window(
         "balls": rows,
         "actors": list(actor_list.values()),
     }
+    if sequence is not None:
+        brief["pose_sequence"] = sequence_rows
+        if extra_images:
+            images.extend(extra_images)
+            brief["guide"] = dict(
+                _GUIDE,
+                pose_sequence=(
+                    "Row-major pages in page order. Each group shows full source, projected skeleton "
+                    "(anatomical left yellow, right blue), WebGL, then a head pair (source above WebGL). "
+                    "crop and head_crop use native pixels. Angles in degrees are model estimates. "
+                    "Compare head yaw to screen_right_yaw, elevation (+up) and roll with the source."
+                ),
+            )
+        missing = [
+            [fid, sid]
+            for fid in ids
+            for sid in sorted(set(focus.get(fid, ())) - {_source_id(p) for p in sequence.get(fid, ())})
+        ]
+        if missing:
+            brief["unshown_targets"] = missing
     (folder / "brief.json").write_text(
         json.dumps(brief, ensure_ascii=False, allow_nan=False, separators=(",", ":")), encoding="utf-8"
     )
@@ -447,11 +664,15 @@ def make_review_pack(
     frames_per_window: int = 60,
     frame_ids: Sequence[int] | None = None,
     actor_ids: Sequence[str] | None = None,
+    dense: bool = False,
+    focus: Mapping[int, Sequence[str]] | None = None,
 ) -> list[dict]:
     """Review the initial or revised replay against the *initial* source JPEGs.
 
     Explicit source frame IDs render every requested frame, up to 12 per sheet.
     Supplying actor_ids focuses pose sheets on those initial track IDs.
+    Dense mode adds full-body, joint and head comparisons for every frame with
+    a visible track. focus lists mandatory initial IDs for individual frames.
     """
     base, replay, output = map(Path, (base, replay, output))
     web = _web(replay)
@@ -475,11 +696,23 @@ def make_review_pack(
     contacts = [{"frame_id": fid, "xyz": initial[fid].get("xyz")} for fid in kicks]
     windows = _windows(frames, frames_per_window, frame_ids)
     samples = [ids if frame_ids is not None else _sample(ids, frames, kicks, fps) for ids in windows]
+    focus = focus or {}
+    sequence = None
+    directions = {}
+    if dense:
+        ids = [fid for group in windows for fid in group]
+        sequence = _dense_subjects(ids, frames, motion, plan, focus, actor_ids, fps)
+        if sequence:
+            from .review_diagnostics import head_directions
+
+            directions = head_directions(web, {fid: frames[fid] for fid in sequence})
     turf_edges = _turf_edges(web)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as temp:
         cache = Path(temp)
-        capture_frames(replay, cache, [fid for group in samples for fid in group])
+        captures = {fid for group in samples for fid in group}
+        captures.update(sequence or {})
+        capture_frames(replay, cache, sorted(captures))
         return [
             _pack_window(
                 base,
@@ -496,6 +729,9 @@ def make_review_pack(
                 plan.get("bounce_frames", []),
                 actor_ids,
                 turf_edges,
+                sequence,
+                directions,
+                focus,
             )
             for i, (ids, group) in enumerate(zip(windows, samples), 1)
         ]
@@ -509,6 +745,7 @@ def main():
     parser.add_argument("--frames-per-window", type=int, default=60)
     parser.add_argument("--frame-ids", type=int, nargs="+")
     parser.add_argument("--actor-ids", nargs="+")
+    parser.add_argument("--dense", action="store_true", help="Add continuous body and head comparisons")
     packs = make_review_pack(**vars(parser.parse_args()))
     for p in packs:
         print(p["window_id"], p["frame_ids"][0], p["frame_ids"][-1], p["images"][0].parent)

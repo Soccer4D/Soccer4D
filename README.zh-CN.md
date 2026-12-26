@@ -93,7 +93,7 @@ done
 
 打开项目仓库，选择能查看图像并执行命令的智能体。填入视频路径、起始帧、结束帧和原始帧率后，发送以下提示词。
 
-> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。逐窗对比原画、预测骨架与原机位渲染，完成两轮视觉复核，保存复现包并启动本地网页预览。
+> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。对重点球员逐帧比较原画、骨架与原机位渲染，检查头部朝向、左右肢体、触球和遮挡。最多修正两轮，验收最终动作并说明未解决的问题，保存复现包并启动本地网页预览。
 
 起止帧都包含在内。视频从第 0 帧计数。使用图片目录时，请填写文件名里的帧号。例如，25 fps 视频的第 0–99 帧一共是 4 秒。
 
@@ -102,7 +102,9 @@ done
 <details>
 <summary>智能体如何逐窗复核</summary>
 
-智能体先按约 4.5 秒一段规划，相邻片段重叠 1 秒。视觉复核另按每窗最多 60 帧进行。球的局部特写覆盖每一帧。全幅对比每窗先选最多 8 帧，若漏掉短暂出现的球员，系统会自动补帧。复核时也可以要求补看细节。若一轮没有改动，复核可能提前结束。实际轮数以 `review_run.json` 为准，证据格式见[复核说明](.agents/skills/soccer-3d-reconstruction/visual-review.md)。
+智能体先按约 4.5 秒一段规划，相邻片段重叠 1 秒。视觉复核另按每窗最多 60 帧进行。球的局部特写覆盖每一帧。全幅对比每窗先选最多 8 帧，若漏掉短暂出现的球员，系统会自动补帧。
+
+`pose_sequence_*.jpg` 按需分页，逐帧展示重点球员，在触球、扑救和交叠前后可同时展示多人。智能体对比头部特写与全身动作，按需补看细节，逐项填写 `pose_checks`。若一轮没有改动，复核就会结束。若最后一轮改变了拟合结果，仅对有动作复核目标的窗口再做一轮只读验收。示例与覆盖范围见[复核指南](docs/VISUAL_REVIEW.md)。
 
 </details>
 
@@ -125,7 +127,9 @@ python scripts/api_reconstruct.py \
   --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-初版存放在 `outputs/clip/initial/`，复核后的网页在 `outputs/clip/web/`。若复核中断，可保留原工作目录与复核设置，移除原始输入和帧参数，改用 `--review-base outputs/clip/initial` 继续。调用统计见 `api_usage.json`。
+上例共 100 帧，两轮完整复核需要 4 次请求，最终验收最多再加 2 次。每次请求会带上该窗口的全部图页，图片增多可能增加费用。初始规划、按需进行的物理检查、补图请求和重试另计。实际调用统计见 `api_usage.json`。
+
+初版存放在 `outputs/clip/initial/`，复核后的网页在 `outputs/clip/web/`。若复核中断，可保留原工作目录与复核设置，移除原始输入和帧参数，改用 `--review-base outputs/clip/initial` 继续。
 
 </details>
 
@@ -146,6 +150,7 @@ python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web
 | --- | --- |
 | `web/` 和 `qa/` | 对照原片检查帧号和时序，重点查看脚与球的接触、遮挡和分段边界处的球员身份。 |
 | `reconstruct_summary.json` 和 `review_run.json` | 检查深度告警、重投影误差中位数及其观测数，以及每轮复核的改动。 |
+| `qa/pose_audit.json` | 查看[动作验收状态](docs/VISUAL_REVIEW.md#check-the-final-poses)、遗漏的帧和目标、未修正的错误及证据不足的判断。 |
 | `web/tracks.csv` 和 `web/camera.json` | 足球状态分为可见 `visible`、估计 `estimated` 和画外 `offscreen`。球员的地面位置标记为 `ground_estimate`。相机文件包含逐帧参数。 |
 | `web/scene.glb` | 用 glTF 查看器打开动画。导出相机采用针孔模型。 |
 | `review_bundle/` | 复现时需要用到，请连同原始帧和代码版本一起保留。 |

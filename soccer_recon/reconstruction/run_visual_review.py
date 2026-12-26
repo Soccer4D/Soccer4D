@@ -13,6 +13,15 @@ import shutil
 from collections.abc import Callable
 from pathlib import Path
 
+from .review_actions import (
+    CHECK_PROMPT,
+    EDIT_PROMPT,
+    VERIFY_PROMPT,
+    add_targets,
+    audit,
+    checked_reply,
+    pose_focus,
+)
 from .review_bundle import freeze_review, restore_review, source_digest
 from .visual_review import export, fit, install_viewer, prepare, read, write
 
@@ -41,7 +50,7 @@ def add_review_arguments(parser):
         "--review-rounds",
         type=int,
         default=2,
-        help="Source/render comparison rounds, including the initial review",
+        help="Maximum correction rounds. A changed final fit receives a read-only pose check.",
     )
     parser.add_argument("--review-window", type=int, default=60, help="Source frames per review window")
     parser.add_argument(
@@ -109,6 +118,7 @@ def _complete(folder, report):
         "evidence.json",
         "team/review.json",
         "pose_review/review.json",
+        "qa/pose_audit.json",
         "flight/review.json",
         "review_run.json",
     ]
@@ -187,6 +197,13 @@ def reproduce(args):
         flush=True,
     )
     manifest = restore_review(bundle, base, folder, images_dir=args.images_dir, reuse_solution=frozen)
+    audit_file = folder / "qa/pose_audit.json"
+    if not frozen and audit_file.is_file():
+        # A fresh numerical solution has not been compared to the source yet.
+        prior = folder / "qa/prior"
+        prior.mkdir(exist_ok=True)
+        for old in (audit_file, *(folder / "qa").glob("qa_*.jpg")):
+            old.rename(prior / old.name)
     for d in ("qa", "work"):
         (folder / d).mkdir(exist_ok=True)
     if not frozen:
@@ -256,6 +273,8 @@ def reproduce(args):
         )
     if not frozen:
         report["steps"] = steps
+    if audit_file.is_file():
+        report["pose_audit"] = _audit_summary(read(audit_file))
     print(f"[review] {sum(checks.values())}/{len(checks)} files match the reference", flush=True)
     return _complete(folder, report)
 
@@ -268,33 +287,48 @@ def _save(path: Path, value):
     tmp.replace(path)
 
 
-def _packs(base, replay, dest, window, ids=None):
+def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=()):
     from .review_images import make_review_pack
 
     index = dest / "windows.json"
+    animation = replay / "web/smplx_anim.bin"
+    digest = _sha(animation) if animation.is_file() else None
     if index.exists():
         entries = read(index)
+        if any(row["animation_sha256"] != digest for row in entries):
+            raise ValueError("Animation changed after visual capture. Use a fresh review directory.")
         if ids is not None and [f for row in entries for f in row["frame_ids"]] != ids:
             raise ValueError("Detail requests changed after capture. Use a fresh review directory.")
         return [{**row, "images": [dest / p for p in row["images"]]} for row in entries]
-    packs = make_review_pack(base, replay, dest, frames_per_window=window, frame_ids=ids)
+    focus, events = pose_focus(base, replay, previous, prior_checks)
+    packs = make_review_pack(
+        base, replay, dest, frames_per_window=window, frame_ids=ids, dense=True, focus=focus
+    )
+    for pack in packs:
+        pack["animation_sha256"] = digest
+        add_targets(pack, events)
+        _save(pack["images"][0].parent / "brief.json", pack["brief"])
     _save(index, [{**p, "images": [str(i.relative_to(dest)) for i in p["images"]]} for p in packs])
     return packs
 
 
-def _collect(packs, source, previous, request, tag, detail=False):
+def _collect(packs, source, previous, request, tag, detail=False, *, final=False, mock=False):
     """Expose the exact model input on disk, including for headless reviews."""
-    from .review_schema import REVIEW_SYSTEM_PROMPT, review_user_prompt, validate_review
+    from .review_schema import REVIEW_SYSTEM_PROMPT, review_user_prompt
 
     patches, missing = [], []
     for pack in packs:
         path = pack["images"][0].parent
-        text = review_user_prompt(pack, previous=previous)
+        text = review_user_prompt(pack, previous=None if final else previous)
         if detail:
             text += (
                 "\n本次是增补细图。请直接给出有依据的修订，仍不可辨认的位置保留不确定性。请勿再次请求细图。"
             )
         system = REVIEW_SYSTEM_PROMPT
+        if pack["brief"].get("pose_targets"):
+            system = ("" if final else system) + CHECK_PROMPT + (VERIFY_PROMPT if final else EDIT_PROMPT)
+            if final:
+                text = "仅验收实际渲染。核对原片与当前结果，按目标逐项报告。\n" + text.split("\n", 1)[1]
         for filename, body in (("system.txt", system), ("prompt.txt", text)):
             prompt = path / filename
             if prompt.exists() and prompt.read_text(encoding="utf-8") != body:
@@ -303,7 +337,17 @@ def _collect(packs, source, previous, request, tag, detail=False):
         reply = path / "reply.json"
         if reply.exists():
             try:
-                patches.append(validate_review(reply.read_text(encoding="utf-8"), pack, source))
+                patches.append(
+                    checked_reply(
+                        reply.read_text(encoding="utf-8"),
+                        pack,
+                        source,
+                        previous=previous,
+                        final=final,
+                        detail=detail,
+                        mock=mock,
+                    )
+                )
             except (TypeError, KeyError, ValueError) as exc:
                 raise ValueError(f"Invalid saved evidence {reply}: {exc}") from exc
         elif request is None:
@@ -314,14 +358,16 @@ def _collect(packs, source, previous, request, tag, detail=False):
                 raw = request(system, text, pack["images"], f"{request_id}/{attempt}")
                 (path / f"response_{attempt}.txt").write_text(raw, encoding="utf-8")
                 try:
-                    patch = validate_review(raw, pack, source)
+                    patch = checked_reply(
+                        raw, pack, source, previous=previous, final=final, detail=detail, mock=mock
+                    )
                 except (TypeError, KeyError, ValueError) as exc:
                     if attempt == 2:
                         raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
                     text += "\n上次 JSON 校验未通过。请依据原图重新输出合规的完整 JSON。\n" + str(exc)[:450]
                     (path / "retry_prompt.txt").write_text(text, encoding="utf-8")
                     continue
-                _save(reply, patch)
+                _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
                 patches.append(patch)
                 break
     return patches, missing
@@ -331,36 +377,49 @@ def _pending(folder, missing):
     path = folder / "review_requests/pending.json"
     _save(path, missing)
     print(
-        f"[review] Chat: inspect the four images, system.txt and prompt.txt in each listed folder. "
+        f"[review] Chat: inspect system.txt, prompt.txt and all sheets including pose_sequence_*.jpg. "
         f"Write {len(missing)} reply.json file(s), then repeat this command. List: {path}",
         flush=True,
     )
     return {"mode": "pending", "replies": missing}
 
 
+def _audit_summary(report):
+    return {**{k: v for k, v in report.items() if k != "checks"}, "targets": len(report["checks"])}
+
+
 def _qa(base, folder, state):
     from .review_images import make_review_pack
 
     ev = state["evidence"]
-    ids = sorted(
-        {f for f, _, _ in ev["contacts"]} | {a["frame_id"] for a in state["pose_review"]["annotations"]}
+    pose = state["pose_review"]
+    report = folder / "qa/pose_audit.json"
+    checks = read(report)["checks"] if report.is_file() else []
+    important = {f for f, _, _ in ev["contacts"]}
+    important.update(row["frame_id"] for row in checks if "fix" in row.values())
+    edited = {a["frame_id"] for k in ("annotations", "silhouette_bounds") for a in pose.get(k, [])}
+    edited.update(k[0] for track in pose.get("head_orientations", []) for k in track["keyframes"])
+    frames = read(base / "web/data.json")["frames"]
+    selected = []
+    for candidates in (important, edited, {f["frameId"] for f in frames}):
+        ids = sorted(candidates.difference(selected))
+        count = min(8 - len(selected), len(ids))
+        selected.extend(ids[round(i * (len(ids) - 1) / max(1, count - 1))] for i in range(count))
+    selected.sort()
+    focus, _ = pose_focus(base, folder, state, checks)
+    (pack,) = make_review_pack(
+        base, folder, folder / "qa/final", frame_ids=selected, dense=True, focus=focus
     )
-    if not ids:
-        frames = read(base / "web/data.json")["frames"]
-        ids = [f["frameId"] for f in frames]
-    count = min(8, len(ids))
-    selected = [ids[round(i * (len(ids) - 1) / max(1, count - 1))] for i in range(count)]
-    pack = make_review_pack(base, folder, folder / "qa/final", frame_ids=selected)[0]
-    for original, name in zip(
-        pack["images"], ("qa_verify.jpg", "qa_pose_mesh.jpg", "qa_ball.jpg", "qa_actors.jpg")
-    ):
+    names = ["qa_verify.jpg", "qa_pose_mesh.jpg", "qa_ball.jpg", "qa_actors.jpg"]
+    names.extend("qa_" + path.name for path in pack["images"][4:])
+    for original, name in zip(pack["images"], names, strict=True):
         for directory in (folder / "qa", folder / "web/qa"):
             shutil.copyfile(original, directory / name)
     return selected
 
 
 def run_review(args, *, request: Callable | None = None, mock=False):
-    """Resume a review from source-aligned requests, then seal the approved inputs and fit."""
+    """Resume a review from source-aligned requests, then save the fit and its review status."""
     from .review_schema import merge_reviews, write_review
 
     base, folder = args.review_base.resolve(), args.work_dir.resolve()
@@ -379,6 +438,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
     _check_clip(clip, args)
     root = folder / "review_requests"
     config = {
+        "pose_review_version": 2,
         **clip,
         "initial_data": _sha(base / "web/data.json"),
         "initial_mesh": _sha(base / "web/smplx_anim.bin"),
@@ -402,29 +462,45 @@ def run_review(args, *, request: Callable | None = None, mock=False):
         base, _ = _updated_base(base, folder)
     previous = None
     history = []
+    assessment = {"checks": []}
     for number in range(1, args.review_rounds + 1):
         tag = f"round_{number:02d}"
         path = root / tag
         done = path / "done.json"
         if done.exists():
             previous = read(path / "merged.json")
+            assessment = read(path / "audit.json")
             history.append(read(done))
             if not history[-1]["changed"]:
                 break
             continue
         current = folder if previous else base
         print(f"[review] {tag}: comparing source images and original-camera WebGL render", flush=True)
-        packs = _packs(base, current, path, args.review_window)
-        patches, missing = _collect(packs, source, previous, request, tag)
+        packs = _packs(
+            base, current, path, args.review_window, previous=previous, prior_checks=assessment["checks"]
+        )
+        patches, missing = _collect(packs, source, previous, request, tag, mock=mock)
         if missing:
             return _pending(folder, missing)
+        assessment = audit(packs, patches, source, mock)
         wanted = sorted({fid for patch in patches for fid in patch["detail_frames"]})
         if wanted:
-            more = _packs(base, current, path / "detail", args.review_window, wanted)
-            details, missing = _collect(more, source, previous, request, tag + "/detail", detail=True)
+            more = _packs(
+                base,
+                current,
+                path / "detail",
+                args.review_window,
+                wanted,
+                previous=previous,
+                prior_checks=assessment["checks"],
+            )
+            details, missing = _collect(
+                more, source, previous, request, tag + "/detail", detail=True, mock=mock
+            )
             if missing:
                 return _pending(folder, missing)
             patches.extend(details)
+            assessment = audit([*packs, *more], patches, source, mock)
         state = merge_reviews(patches, source, previous=previous)
         state = write_review(state, base, folder)
         changed = previous != state
@@ -434,13 +510,17 @@ def run_review(args, *, request: Callable | None = None, mock=False):
                 prepare(base, cache)
             fit(base, folder, args.device, steps)
             export(base, folder, fast=True)
+        if not changed and assessment["checks"]:
+            assessment["animation_sha256"] = packs[0]["animation_sha256"]
         _save(path / "merged.json", state)
+        _save(path / "audit.json", assessment)
         entry = {
             "round": number,
             "windows": len(packs),
             "detail_frames": wanted,
             "responses": len(patches),
             "changed": changed,
+            "input_pose_audit": _audit_summary(assessment),
             "fit": read(folder / "qa/pose_fit.json")["after"],
         }
         _save(done, entry)
@@ -448,10 +528,43 @@ def run_review(args, *, request: Callable | None = None, mock=False):
         history.append(entry)
         if not changed:
             break
+    # An unchanged round already examined the exact final mesh. Never approve the
+    # last correction on the strength of an earlier render or a low 2D residual.
+    verification = 0
+    if history[-1]["changed"] and not mock and any(f["players"] for f in frames):
+        tag = "round_final"
+        packs = _packs(
+            base,
+            folder,
+            root / tag,
+            args.review_window,
+            previous=previous,
+            prior_checks=assessment["checks"],
+        )
+        targets = [p for p in packs if p["brief"].get("pose_targets")]
+        checks, missing = _collect(targets, source, previous, request, tag, final=True)
+        if missing:
+            return _pending(folder, missing)
+        verification = len(targets)
+        by_window = {p["window_id"]: a for p, a in zip(targets, checks, strict=True)}
+        assessment = audit(packs, [by_window.get(p["window_id"], {}) for p in packs], source, mock)
+        if assessment["checks"]:
+            assessment["animation_sha256"] = packs[0]["animation_sha256"]
+    assessment["verification_windows"] = verification
+    if assessment["checks"] and assessment["animation_sha256"] != _sha(folder / "web/smplx_anim.bin"):
+        raise ValueError("Current motion differs from the reviewed animation")
+    _save(folder / "qa/pose_audit.json", assessment)
+    print(
+        f"[review] Pose assessment: {assessment['status']}, {assessment['needs_fix']} need edits, "
+        f"{assessment['uncertain']} uncertain. See qa/pose_audit.json",
+        flush=True,
+    )
     (root / "pending.json").unlink(missing_ok=True)
     # Directory names must not change exported scene files for the same reviewed source.
     sequence = f"{clip['first_frame']}_{clip['last_frame']}_{config['source'][:16]}"
     _export(base, folder, args, sequence_id=sequence)
+    if assessment["checks"] and assessment["animation_sha256"] != _sha(folder / "web/smplx_anim.bin"):
+        raise ValueError("Exported motion differs from the reviewed animation")
     selected = _qa(base, folder, previous)
     mode = "mock" if mock else ("api" if request is not None else "chat")
     target = args.freeze_review or folder / "review_bundle"
@@ -462,6 +575,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
             "mode": mode,
             **clip,
             "rounds": history,
+            "pose_audit": _audit_summary(assessment),
             "qa_frames": selected,
             "review_bundle": str(target),
             "bundle_sha256": _sha(target / "manifest.json"),

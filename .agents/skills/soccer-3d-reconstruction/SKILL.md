@@ -20,7 +20,7 @@ description: >-
 
 ## Select the requested run
 
-For an **exact replay** of a reviewed result, use the saved bundle and original JPGs. Skip new perception, planning and visual judgments. Use a fresh `W`. The API module accepts the same replay flags without loading model credentials. Only add `--refit-review` if the user wants to solve again using the saved judgments. See [the replay guide](../../../docs/VISUAL_REVIEW.md) for the Di María bundle and both prompts.
+For an **exact replay** of a reviewed result, use the saved bundle and original JPGs. Skip new perception, planning and visual judgments. Use a fresh `W`. The API module accepts the same replay flags without loading model credentials. Only add `--refit-review` if the user wants to solve again using the saved judgments. See [the replay guide](../../../docs/VISUAL_REVIEW.md) for both entry points. Report any restored pose audit as historical. Older bundles can lack one, and matching hashes alone cannot verify the poses. A refit needs a fresh visual check.
 
 ```bash
 export PYTHONPATH=.
@@ -102,15 +102,20 @@ V="${W}_reviewed"
   --review-base "$W" --work-dir "$V" --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-While `$V/review_requests/pending.json` exists, **the Chat agent** processes each pending window. Read its `system.txt`, `prompt.txt`, `comparison.jpg`, `pose.jpg`, `ball.jpg` and `actors.jpg` together. Write a JSON patch at the listed `reply.json` path, using `{}` only after visual comparison supports leaving it unchanged. Use `detail_frames` for additional source/render pairs. Run the identical command after each batch. Complete the detail requests and review the updated renders. A pending response is an intermediate checkpoint. Do not delegate this work to the user or substitute mock replies. The same [review prompt and validation](../../../soccer_recon/reconstruction/review_schema.py) govern both entry points.
+While `$V/review_requests/pending.json` exists, **the Chat agent** processes each pending window. Do not delegate this work to the user or substitute mock replies. Run the identical command after each batch until all requests are complete. The same [review schema](../../../soccer_recon/reconstruction/review_schema.py) and [pose checks](../../../soccer_recon/reconstruction/review_actions.py) govern both entry points.
 
-For each reconstruction in Chat, compare the source, skeleton and actual WebGL render in the original camera. Review the whole action, including ordinary running, both sides of each contact, tracking gaps, overlaps, camera cuts and the ending. Inspect additional frames beyond the user's examples. Compare front/back ordering again from a second view. Check the complete page with its controls visible.
+1. Read `system.txt`, `prompt.txt` and `brief.json`. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **all** `pose_sequence_*.jpg` pages. Compare source, skeleton, original-camera WebGL and paired head crops frame by frame. Follow the selected players through ordinary running, contacts, saves, overlaps and the end of the action. Inspect transitions across windows and re-establish identity after cuts or gaps.
+2. Check head direction against the chin, ears, hairline and shoulders. Track anatomical left and right through the swing, planted foot and follow-through. Verify which arm is behind the torso. Inspect any warnings about head tilt, sudden turns or possible left/right swaps against the source. Avoid inferring head direction from running direction, the ball or a small 2D error.
+3. Write `reply.json` at the listed path. Include one `pose_checks` entry per `brief.pose_targets` item, even when no edits are needed. Record `ok`, `fix` or `uncertain` for each part with source evidence. Follow the [reply rules](visual-review.md#per-window-replies) for edits and `detail_frames`. Use `{}` only after inspecting a window with no targets and no changes.
+4. Inspect the revised render. After a changed last round the runner can request one read-only `round_final` for windows with pose targets. Return only `pose_checks` for those windows. Record any remaining errors and uncertainty. Never edit or request more images in this pass.
+
+Inspect additional frames beyond the user's examples. Compare front/back ordering again from a second view. Check the complete page with its controls visible.
 
 Record the visual judgments in a fresh clip-specific review folder. Keep frame IDs, colours, occlusions and action choices out of shared solver and viewer code. Use the [review format and commands](visual-review.md). Follow the ball against the moving background and separate measured centres from estimates. For a hidden interval, assess plausible flight, bounce and contact alternatives against frames before and after it. Mark the remaining uncertainty. Keep unsupported exits offscreen.
 
-Review shirt colours before and after crossings, resolve identity changes, and inspect anatomical left and right sides. Fit the predicted mesh to the observed joints, silhouettes and contact geometry. Render again and compare adjacent frames, including frames outside the annotated set. Repeat when corrections introduce visible errors. Save original-camera render comparisons in `qa/qa_verify.jpg` and joint comparisons in `qa/qa_pose_mesh.jpg`. Report fitting residuals separately from independent evaluations.
+Review shirt colours before and after crossings and resolve identity changes. Fit the predicted mesh to observed joints, silhouettes and contact geometry. During correction rounds, compare adjacent frames, including frames outside the annotated set. Revise or withdraw edits that introduce visible errors. Save original-camera render comparisons in `qa/qa_verify.jpg` and joint comparisons in `qa/qa_pose_mesh.jpg`. Report fitting residuals separately from independent evaluations.
 
-Verify the final QA images and `review_run.json`. The last round may still contain changes. Keep any unresolved issues visible. The runner saves `$V/review_bundle` and `prediction_lock.sha256`. For delivery set `W="$V"`. Preserve the initial folder and original frames.
+Inspect the final QA images, `qa/pose_audit.json` and `pose_audit` in `review_run.json`. Report the [status](../../../docs/VISUAL_REVIEW.md#check-the-final-poses), missing frames and targets, unresolved errors and uncertainty. Distinguish frame coverage from coverage of individual players. The runner saves `$V/review_bundle` and `prediction_lock.sha256`. For delivery set `W="$V"`. Preserve the initial folder and original frames.
 
 ## API entry point
 
@@ -122,7 +127,9 @@ When asked for API execution, run the single command below in place of the Chat 
   --visual-review --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-Use `--images-dir` or `--video` for raw sources. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. The subsequent `--visual-review` adds one vision call per window per round plus any detail requests and retries. At 878 frames the default two passes use 30 regular review calls. Use only the authorized model and budget. The initial solve goes in `$W/initial`, the reviewed output in `$W/web`. Resume an interrupted visual pass with `--review-base "$W/initial" --work-dir "$W"`, the same settings and no raw input flags. Check `api_usage.json` and any `reflection_reply.txt`. With `--reuse-preprocess`, the frame range, fps, chunk settings and versioned camera cache must match. `--force-refine` takes precedence.
+Use `--images-dir` or `--video` for raw sources. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. Use only the authorized model and budget. Each `--visual-review` round uses one request per window, including all image pages. The extra images can raise token costs. If the last round changes the fit, budget one further request per window with pose targets. For 100 frames at default settings, two full rounds use four requests plus up to two for verification. Planning, conditional physics checks, detail requests and retries count separately.
+
+The initial solve goes in `$W/initial`, the reviewed output in `$W/web`. Resume an interrupted visual pass with `--review-base "$W/initial" --work-dir "$W"`, the same settings and no raw input flags. Use a fresh directory if the review protocol or prompts have changed. Check `api_usage.json` and any `reflection_reply.txt`. With `--reuse-preprocess`, the frame range, fps, chunk settings and versioned camera cache must match. `--force-refine` takes precedence.
 
 ## QA and delivery for both entry points
 
