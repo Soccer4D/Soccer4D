@@ -2,6 +2,7 @@
 <p align="center"><strong>Monocular Match Reconstruction via Specialist Perception and Vision-Language Reasoning</strong></p>
 <p align="center">
   <a href="https://soccer4d.github.io/">Project page</a> ·
+  <a href="https://soccer4d.github.io/#video">Project video</a> ·
   <a href="https://soccer4d.github.io/#interactive-examples">Interactive demo</a> ·
   <a href="https://soccer4d.github.io/#abstract">Abstract</a> ·
   <a href=".agents/skills/soccer-3d-reconstruction/SKILL.md">Reconstruction Skill</a> ·
@@ -34,7 +35,7 @@ A close match in the broadcast view can still hide a depth error. At a shallow c
 | Goal | What you need |
 | --- | --- |
 | [Explore four plays online](https://soccer4d.github.io/#interactive-examples) | A browser with WebGL2. No setup or API key. |
-| [Reconstruct a new clip](#reconstruct-your-own-clip) | The code in this repository, asset packs 01–03 and a vision-capable agent or API. |
+| [Reconstruct a new clip](#reconstruct-your-own-clip) | [Three project files and the upstream models](#2-download-the-reconstruction-assets), plus a vision-capable agent or API. |
 | [Replay a saved reconstruction](#replay-a-saved-reconstruction) | A review bundle and its matching source frames. No new model calls. |
 | [Run the demos locally](#run-the-demos-locally) | The [website repository](https://github.com/Soccer4D/soccer4d.github.io) for the four online plays, or pack 05 for the separate six-scene gallery. |
 
@@ -42,19 +43,7 @@ A close match in the broadcast view can still hide a depth error. At a shallow c
 
 Choose one continuous shot with visible pitch markings. For a first run, use a few seconds around a pass or shot. Keep the original frame rate and use a fresh output directory for each run.
 
-### 1. Get the assets
-
-**Public download links for the RC3 archives are pending.** To reconstruct a new clip, obtain packs **01, 02 and 03** from the project maintainers. You can run the four public examples without any of these packs. The [asset manifest](docs/ASSETS.md) lists filenames, sizes and SHA-256 checksums.
-
-| Archive | Contents | When to use |
-| --- | --- | --- |
-| `01_weights_perception_calib.tar.gz` | Perception and camera calibration weights | New clips |
-| `02_weights_smplx_body.tar.gz` | Neutral SMPL-X body model and mean pose parameters | New clips |
-| `03_assets_player_appearance.tar.gz` | Player meshes, kit templates and textures | New clips |
-| `04_assets_blender_stadium.tar.gz` | Stadium assets for Blender | Optional offline rendering |
-| `05_demo_clips_bundle.tar.gz` | A separate six-scene gallery and review records | Optional local examples |
-
-### 2. Install the environment
+### 1. Install the environment
 
 This example uses Linux, Bash and Python 3.10. Run subsequent commands from the repository root. Inference defaults to `cuda:0`. Use PyTorch and torchvision builds compatible with your GPU and driver. Visual review requires Chromium with WebGL2. Install FFmpeg for video export.
 
@@ -67,12 +56,60 @@ python -m pip install -e ".[review]"
 python -m playwright install chromium
 ```
 
-Set `PACKS` to the directory containing the archives. The installer checks each selected file against the [pinned checksums](configs/asset_checksums.txt) before extracting it. It does not download files.
+### 2. Download the reconstruction assets
+
+**Check access first.** You need three Soccer4D files for a new clip. They have no public download link yet. If you only want to explore a match, [open the four replays](https://soccer4d.github.io/#interactive-examples) or [run them locally](#run-the-demos-locally) without any model downloads.
+
+| Get from the project maintainers | Save under the repository root |
+| --- | --- |
+| Joint model for detection, player meshes and ball height | `weights/soccer_yolo_unified.pt` |
+| Player mesh and kit template | `assets/appearance/smplx_pbr_mesh.bin` and `assets/appearance/kit_template.png` |
+
+Create the folders below, then place the three files at the paths above.
+
+```bash
+mkdir -p weights/pnlcalib assets/smplx assets/appearance
+```
+
+**Get the remaining files from their original providers.** The commands below download the two single-view calibration models and the recommended mean parameters. The SMPL-X body model requires a separate login.
+
+| Source | What to download | Destination |
+| --- | --- | --- |
+| [PnLCalib](https://github.com/mguti97/PnLCalib#weights) | [SV_kp](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_kp) and [SV_lines](https://github.com/mguti97/PnLCalib/releases/download/v1.0.0/SV_lines) | `weights/pnlcalib/` |
+| [SMPL-X](https://smpl-x.is.tue.mpg.de/download.php) | Register, accept the applicable terms and extract the neutral **NPZ** model | `assets/smplx/SMPLX_NEUTRAL.npz` |
+| [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [Mean pose and shape](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz) (recommended) | `assets/smpl_mean_params.npz` |
+
+```bash
+PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
+curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
+curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines
+curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz \
+  -o assets/smpl_mean_params.npz
+```
+
+<details>
+<summary>Check the six required files or use existing RC3 archives</summary>
+
+Run this from the repository root. It prints only missing or empty files. For exact versions, compare the [individual SHA-256 checksums](docs/ASSETS.md#file-checksums).
+
+```bash
+for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
+            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/{smplx_pbr_mesh.bin,kit_template.png}
+do
+  test -s "$file" || echo "Missing or empty: $file"
+done
+```
+
+If you already have authorized copies of RC3 packs 01–03, you can install them **instead of** the manual steps above. The installer checks the [archive hashes](configs/asset_checksums.txt) and extracts the files locally. It overwrites matching paths.
 
 ```bash
 PACKS=/path/to/release_packages
 python scripts/setup_assets.py --packages-dir "$PACKS" --only 01_ 02_ 03_
 ```
+
+</details>
+
+The [optional 2D pose model](docs/ASSETS.md#optional-2d-pose-model) is for pose comparison. A standard YOLO checkpoint cannot replace the Soccer4D joint model. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
 
 ### 3. Reconstruct in Chat (recommended)
 
@@ -152,16 +189,17 @@ git clone --depth 1 https://github.com/Soccer4D/soccer4d.github.io.git soccer4d-
 python -m http.server 8765 --bind 127.0.0.1 --directory soccer4d-site
 ```
 
-**Six local examples from pack 05.** Stop the previous server with Ctrl+C. From the reconstruction repository root, set `PACKS` as above, then run the commands below. Visit [the gallery](http://127.0.0.1:8765/) on the same port.
+**Optional six-scene gallery.** If you already have [RC3 pack 05](docs/ASSETS.md), stop the previous server with Ctrl+C. From the reconstruction repository root, run the commands below and open [the gallery](http://127.0.0.1:8765/).
 
 ```bash
+PACKS=/path/to/release_packages
 python scripts/setup_assets.py --packages-dir "$PACKS" --only 05_
 python demo/serve.py 8765 --local
 ```
 
 ## Render a replay
 
-WebGL, Blender V1 and Blender Ray Tracing use the same player motion, ball trajectory and cameras. Switching renderers requires no new reconstruction. To capture the WebGL replay, use the reviewed `web/` directory.
+WebGL, Blender Standard (`v1`) and Blender Cinematic (`raytrace`) use the same player motion, ball trajectory and cameras. Switching renderers requires no new reconstruction. To capture the WebGL replay, use the reviewed `web/` directory.
 
 ```bash
 python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip/replay.mp4
@@ -170,11 +208,19 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>Render both Blender versions</summary>
 
-Install Blender 4.2 and FFmpeg. Set `BLENDER_BIN` to your Blender executable. The example uses GPU 0 and pack 04. It prepares a separate presentation copy so the checked reconstruction remains unchanged.
+Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face textures from pack 03](docs/ASSETS.md#player-appearance). Download the World Cup boards and stands from the website repository below, or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
+
+```bash
+mkdir -p assets/stadium
+STADIUM=https://raw.githubusercontent.com/Soccer4D/soccer4d.github.io/04c808c27ab393c046a55572ec3c8f552011aebf/assets/clips/stadium
+curl -fL "$STADIUM/lusail_led.png" -o assets/stadium/lusail_led_v21.png
+curl -fL "$STADIUM/stands.png" -o assets/stadium/wc2022_crowd_stands.png
+```
+
+Set `BLENDER_BIN` to your Blender executable. Work on a copy to preserve the reviewed result.
 
 ```bash
 export BLENDER_BIN=/path/to/blender
-python scripts/setup_assets.py --packages-dir "$PACKS" --only 04_
 python -c "import shutil; shutil.copytree('outputs/clip/web', 'outputs/presentation/web')"
 python scripts/upgrade_appearance.py --web-dir outputs/presentation/web --theme auto
 ```

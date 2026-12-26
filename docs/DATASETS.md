@@ -1,6 +1,6 @@
 # Training data and evaluation inputs
 
-Preprocessing a new video uses the operator's source images and asset packs 01–03. A local playback demo uses pack 05. Neither workflow needs the training corpus.
+To reconstruct a new video, follow the [model and asset instructions](../README.md#2-download-the-reconstruction-assets). To play the four public examples, use the [website repository](https://github.com/Soccer4D/soccer4d.github.io). Both workflows run without training datasets.
 
 ## Optional training data
 
@@ -9,9 +9,11 @@ Obtain the datasets and annotations separately from their respective providers. 
 | Source | Directory | Expected input |
 | --- | --- | --- |
 | ISSIA-Soccer | `data/issia_soccer/` | Six camera videos in `original/videos` and ViPER XGTF labels in `original/annotations` |
-| SoccerNet v3 | `data/soccernet_v3/` | League, season and match directories containing images and `Labels-v3.json` |
-| WorldPose | `data/worldpose/data/worldpose_full_20261013/` | Split assignments, source frames and the corresponding annotations |
+| [SoccerNet v3](https://www.soccer-net.org/data) | `data/soccernet_v3/` | League, season and match directories containing images and `Labels-v3.json` |
+| [WorldPose](https://eth-ait.github.io/WorldPoseDataset/) | `data/worldpose/data/worldpose_full_20261013/` | Split assignments, source frames and the corresponding annotations |
 | Local footage | `data/self/segments/` | Operator-provided images for private experiments |
+
+WorldPose requires a data request and a separate agreement for the footage. Follow SoccerNet’s access instructions for protected content. Request the original ISSIA-Soccer videos and ViPER annotations from the dataset provider.
 
 The earlier nested ISSIA and SoccerNet layouts are also recognized. Set `SOCCER4D_WORLDPOSE_ROOT` to use the same custom WorldPose directory for indexing, training, evaluation and the perception test. Root flags on the indexing command override its defaults.
 
