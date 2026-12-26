@@ -314,6 +314,21 @@ def build_anatomical_uv_atlas(
     vmapping = np.asarray(vmapping_list, dtype=np.int32)
     verts_uv = np.asarray(verts_uv_list, dtype=np.float32)
 
+    # Splitting the kit seams changes the traversal order. Keep both eye globes
+    # in the vertex ranges used by the WebGL and Blender portrait shaders.
+    from soccer_recon.appearance.portrait_shader import EYE_END, EYE_START, VERTEX_RUNS
+
+    eyes = (vmapping >= EYE_START) & (vmapping < EYE_END)
+    slots = np.zeros(len(vmapping), dtype=bool)
+    for start, stop in VERTEX_RUNS:
+        slots[start:stop] = True
+    if eyes.sum() == slots.sum() == EYE_END - EYE_START and not np.array_equal(eyes, slots):
+        order = np.empty(len(vmapping), dtype=np.int32)
+        order[slots] = np.flatnonzero(eyes)
+        order[~slots] = np.flatnonzero(~eyes)
+        vmapping, verts_uv = vmapping[order], verts_uv[order]
+        faces_uv = np.argsort(order)[faces_uv].astype(np.int32)
+
     pos_u = pos[vmapping]
     nrm_u = nrm[vmapping]
     bidx_u = mesh["bidx"][vmapping]

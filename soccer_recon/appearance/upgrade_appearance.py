@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
-"""Pure Player Appearance Upgrader for dkw Visual-Review Web Bundles (ZERO motion changes).
+"""Prepare an optional UV player mesh and kit textures on a copy of a replay.
 
-Upgrades ONLY the mannequin avatar appearance inside any dkw `web/` bundle:
-  1. Canonical mesh upgrade (`smplx_uv_mesh.bin` + `smplx_pbr_mesh.bin`):
-     - SMPL-X 55-joint relaxed athletic hands (`tools/articulated_hands.py`) — zero claw fingers
-     - Sculpted athletic hair silhouette & subtle garment tailoring (`tools/appearance_mesh_detail.py`)
-     - Welded smooth normals & verified corneal eye globes (`tools/portrait_shader.py`)
-  2. Real broadcast color sampling (`frames/*.jpg` + `data.json` player boxes):
-     - Replaces dkw's hardcoded `actorIdx % 4` skin/hair/boot cycling with broadcast-sampled colors
-  3. 1024x1024 Photorealistic per-player UV textures (`player_uv_textures.json` + `uv_p*.jpg`):
-     - Validated real-photo face library (25 portraits) with seamless LAB skin harmonization
-     - Corneal iris swatch at (615, 193) for WebGL2 & Blender corneal eye globe shading
-     - Multi-frequency directional hair strands matched to each player's broadcast hair tone
-     - Authentic 1024x1024 match kits auto-matched to `web/kit_*.png` + theme (WC2022 / UCL25 / generic)
-     - Pro laced cleats & goalkeeper latex gloves + seam-free UV gutter padding
-  4. Strict Motion Invariance Verification:
-     - Computes SHA256 of `smplx_anim.bin`, `motion.json`, and `data.json` before and after;
-       guarantees 0 bytes modified in reconstructed poses, cameras, or ball trajectory.
+Use team colors and procedurally drawn kits by default. Read portrait textures
+or a reference jersey only from explicitly supplied locations. Check the
+animation, scene and motion data before and after the upgrade.
 """
 from __future__ import annotations
 
@@ -52,8 +39,6 @@ from soccer_recon.appearance.uv_atlas_builder import build_anatomical_uv_atlas, 
 DEFAULT_PBRM = ROOT / "assets/appearance/smplx_pbr_mesh.bin"
 DEFAULT_ORIG_PBRM = ROOT / "assets/appearance/smplx_pbr_mesh_orig.bin"
 DEFAULT_SMPLX_NPZ = ROOT / "assets/smplx/SMPLX_NEUTRAL.npz"
-DEFAULT_FACE_LIB = ROOT / "assets/appearance/face_library"
-DEFAULT_REF_KITS = ROOT / "assets/appearance/reference_kits"
 DEFAULT_TEMPLATE_DIR = ROOT / "web_template"
 
 DEFAULT_SQUAD_NUMS = [
@@ -100,13 +85,19 @@ def build_upgraded_canonical_meshes(
     smplx_npz: Path = DEFAULT_SMPLX_NPZ,
 ) -> Tuple[Dict[str, np.ndarray], bytes, bytes]:
     """Build or load cached canonical real-human UVBM & PBRM meshes (relaxed hands + sculpted hair)."""
+    if not pbrm_path.is_file():
+        raise FileNotFoundError(f"Missing {pbrm_path}. Run python scripts/build_player_mesh.py first.")
+    # An older appearance cache may refer to a different vertex layout.
+    hand_ref = orig_pbrm_path if orig_pbrm_path.is_file() else pbrm_path
+    inputs = (pbrm_path, hand_ref, smplx_npz)
+    digest = hashlib.sha256(str([_sha256_file(path) for path in inputs]).encode()).hexdigest()
+    cache_dir = cache_dir / digest[:20]
     cache_dir.mkdir(parents=True, exist_ok=True)
     atlas_cache = cache_dir / "canonical_atlas_512.npz"
     uvbm_cache = cache_dir / "canonical_smplx_uv_mesh.bin"
     pbrm_cache = cache_dir / "canonical_smplx_pbr_mesh.bin"
 
     pbrm_src = pbrm_path
-    hand_ref = orig_pbrm_path if orig_pbrm_path.is_file() else pbrm_path
     if atlas_cache.is_file() and uvbm_cache.is_file() and pbrm_cache.is_file():
         with np.load(atlas_cache) as d:
             atlas = {k: d[k] for k in d.files}
@@ -302,7 +293,7 @@ def build_kit_spec_for_role(
     boot_acc: Tuple[int, int, int],
     kit_colors: Dict[str, Dict[str, Tuple[int, int, int]]],
     sheet_dir: Path,
-    ref_kit_dir: Path = DEFAULT_REF_KITS,
+    ref_kit_dir: Optional[Path] = None,
 ) -> KitSpec:
     role = kit_role.lower()
     kc = kit_colors.get(role) or kit_colors.get("gk" if "gk" in role else "home") or {
@@ -415,8 +406,8 @@ def build_kit_spec_for_role(
                 (22, 26, 32), (108, 174, 224), (242, 245, 248), (242, 244, 248), (92, 162, 218),
                 (240, 243, 247), boot_rgb, boot_acc, (244, 246, 248), print_front_number=False,
             )
-        fra_ref = ref_kit_dir / "fra_2022_home_jersey.jpg"
-        sheet = fra_ref if fra_ref.is_file() else _make_studio_flatlay_sheet(
+        fra_ref = ref_kit_dir / "fra_2022_home_jersey.jpg" if ref_kit_dir else None
+        sheet = fra_ref if fra_ref and fra_ref.is_file() else _make_studio_flatlay_sheet(
             sheet_dir / "fra_2022_navy_sheet.jpg",
             base_rgb=(20, 34, 74), collar_rgb=(220, 192, 92), cuff_rgb=(20, 34, 74),
             crest_rgb=(226, 198, 96),
@@ -598,8 +589,8 @@ def sample_broadcast_appearance(
     return sampled
 
 
-def load_real_face_library(face_lib_dir: Path = DEFAULT_FACE_LIB) -> List[Dict[str, Any]]:
-    """Load validated photorealistic 1024x1024 anatomical UV faces."""
+def load_real_face_library(face_lib_dir: Path) -> List[Dict[str, Any]]:
+    """Load user-supplied anatomical UV textures from an explicit directory."""
     lib: List[Dict[str, Any]] = []
     for p in sorted(face_lib_dir.glob("p*.jpg")):
         bgr = cv2.imread(str(p))
@@ -612,8 +603,17 @@ def load_real_face_library(face_lib_dir: Path = DEFAULT_FACE_LIB) -> List[Dict[s
         lum = float(np.median(0.299 * cheek[:, :, 0] + 0.587 * cheek[:, :, 1] + 0.114 * cheek[:, :, 2]))
         lib.append({"name": p.stem, "rgb": rgb, "lum": lum, "skin_med": np.median(cheek.reshape(-1, 3), axis=0)})
     if not lib:
-        raise FileNotFoundError(f"No photorealistic UV face textures found in {face_lib_dir}")
+        raise FileNotFoundError(f"No readable p*.jpg UV face textures found in {face_lib_dir}")
     return lib
+
+
+def _base_uv_1024(skin_rgb: np.ndarray, hair_rgb: np.ndarray) -> np.ndarray:
+    """Seed the anatomical atlas with actor colors and a neutral iris swatch."""
+    uv = np.full((1024, 1024, 3), skin_rgb, dtype=np.uint8)
+    uv[6:178, 594:1018] = np.clip(hair_rgb, 0, 255)
+    x, y = SWATCH
+    uv[y, x] = (84, 62, 48)
+    return uv
 
 
 def _harmonize_face_and_hair_1024(
@@ -624,7 +624,7 @@ def _harmonize_face_and_hair_1024(
     beard_amt: float,
     actor_seed: int,
 ) -> np.ndarray:
-    """Transfer real-photo face onto Chart 2 with seamless skin harmony + corneal iris + organic hair."""
+    """Match a base or portrait UV texture to the actor's skin and hair colors."""
     out = uv_rgb.copy()
     src_face = face_src_rgb[180:451, 600:1010].astype(np.float32)
     src_skin = np.median(src_face[88:128, 162:242].reshape(-1, 3), axis=0)
@@ -692,11 +692,12 @@ def upgrade_web_bundle_appearance(
     web_dir: Path,
     theme: str = "auto",
     cache_dir: Optional[Path] = None,
-    face_lib_dir: Path = DEFAULT_FACE_LIB,
+    face_lib_dir: Optional[Path] = None,
     sample_broadcast: bool = True,
     sync_web_template: bool = True,
+    ref_kit_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Upgrade a dkw `web/` bundle with photorealistic player avatars without altering any motion."""
+    """Build replay textures while preserving motion and camera data."""
     t0 = time.time()
     web_dir = web_dir.resolve()
     if cache_dir is None:
@@ -719,8 +720,8 @@ def upgrade_web_bundle_appearance(
         for ma in mot.get("meta", {}).get("actors", []):
             mot_roles[str(ma.get("id"))] = ma
 
+    face_lib = load_real_face_library(face_lib_dir) if face_lib_dir is not None else []
     atlas, uvbm_bytes, pbrm_bytes = build_upgraded_canonical_meshes(cache_dir=cache_dir)
-    face_lib = load_real_face_library(face_lib_dir)
     kit_colors = _sample_kit_png_colors(web_dir)
     resolved_theme = infer_match_theme(web_dir, dat, kit_colors) if theme == "auto" else theme
 
@@ -776,12 +777,14 @@ def upgrade_web_bundle_appearance(
         ba_f = np.asarray(act.get("bootAccent", [0.92, 0.94, 0.96]), dtype=np.float32) * 255.0
 
         sk_f = np.clip(sk_f, [74.0, 52.0, 38.0], [230.0, 190.0, 162.0])
-        sk_lum = float(0.299 * sk_f[0] + 0.587 * sk_f[1] + 0.114 * sk_f[2])
         beard = float(act.get("beard", 0.0))
 
-        ranked = sorted(face_lib, key=lambda x: abs(x["lum"] - sk_lum))
-        pool = ranked[: min(5, len(ranked))]
-        face_entry = pool[ai % len(pool)]
+        if face_lib:
+            sk_lum = float(0.299 * sk_f[0] + 0.587 * sk_f[1] + 0.114 * sk_f[2])
+            pool = sorted(face_lib, key=lambda x: abs(x["lum"] - sk_lum))[:5]
+            base_uv = pool[ai % len(pool)]["rgb"]
+        else:
+            base_uv = _base_uv_1024(sk_f, hr_f)
 
         sq_num = str(act.get("jerseyNumber") or act.get("number") or DEFAULT_SQUAD_NUMS[ai % len(DEFAULT_SQUAD_NUMS)])
         if kit_role in ("gk", "gk_home", "gk_away"):
@@ -794,10 +797,10 @@ def upgrade_web_bundle_appearance(
         acc_t = tuple(int(np.clip(c, 20, 248)) for c in ba_f)
 
         kspec = build_kit_spec_for_role(
-            resolved_theme, kit_role, sq_num, boot_t, acc_t, kit_colors, sheet_dir
+            resolved_theme, kit_role, sq_num, boot_t, acc_t, kit_colors, sheet_dir, ref_kit_dir
         )
-        uv_1024 = upgrade_kit_uv_1024(face_entry["rgb"], atlas, kit_spec=kspec, skin_rgb_ref=sk_f)
-        uv_1024 = _harmonize_face_and_hair_1024(uv_1024, face_entry["rgb"], sk_f, hr_f, beard, ai + 1)
+        uv_1024 = upgrade_kit_uv_1024(base_uv, atlas, kit_spec=kspec, skin_rgb_ref=sk_f)
+        uv_1024 = _harmonize_face_and_hair_1024(uv_1024, base_uv, sk_f, hr_f, beard, ai + 1)
         uv_1024 = paint_pro_boots_1024(uv_1024, boot_t, acc_t)
         if kit_role in ("gk", "gk_home", "gk_away") or act.get("gloves"):
             uv_1024 = _paint_gk_gloves_1024(uv_1024)
@@ -851,11 +854,14 @@ def upgrade_web_bundle_appearance(
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Upgrade mannequin player appearance on a dkw web bundle (zero motion edits).")
-    ap.add_argument("--web-dir", required=True, help="Path to dkw web/ directory")
+    ap = argparse.ArgumentParser(description="Prepare player geometry and textures for an exported replay.")
+    ap.add_argument("--web-dir", required=True, help="Path to the exported web/ directory")
     ap.add_argument("--theme", choices=["auto", "wc2022", "ucl25", "generic"], default="auto")
     ap.add_argument("--cache-dir", default="", help="Optional cache directory for canonical meshes and kit sheets")
-    ap.add_argument("--face-lib-dir", default=str(DEFAULT_FACE_LIB))
+    ap.add_argument("--reference-kit-dir", type=Path,
+                    help="Optional directory containing a licensed fra_2022_home_jersey.jpg for the wc2022 away kit")
+    ap.add_argument("--face-lib-dir", type=Path,
+                    help="Optional directory of p*.jpg anatomical UV textures you have permission to use")
     ap.add_argument("--no-broadcast-sample", action="store_true", help="Skip sampling skin/hair/boot from web/frames/")
     ap.add_argument("--no-web-sync", action="store_true", help="Do not copy upgraded webgl-renderer.js/index.html into web_dir")
     args = ap.parse_args()
@@ -864,7 +870,8 @@ def main() -> None:
         web_dir=Path(args.web_dir),
         theme=args.theme,
         cache_dir=Path(args.cache_dir) if args.cache_dir else None,
-        face_lib_dir=Path(args.face_lib_dir),
+        face_lib_dir=args.face_lib_dir,
+        ref_kit_dir=args.reference_kit_dir,
         sample_broadcast=not args.no_broadcast_sample,
         sync_web_template=not args.no_web_sync,
     )

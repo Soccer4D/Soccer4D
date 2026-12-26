@@ -23,7 +23,7 @@
 
 Reconstruct a pass or shot from a few seconds of your own footage. Choose a continuous shot with clear pitch markings.
 
-Before installing, make sure you can obtain the [three project files](#2-download-the-reconstruction-assets) and register for an [SMPL-X account](https://smpl-x.is.tue.mpg.de/download.php).
+Before you begin, [register for SMPL-X](https://smpl-x.is.tue.mpg.de/download.php) and review the [model license](https://smpl-x.is.tue.mpg.de/modellicense.html).
 
 ### 1. Install the environment
 
@@ -44,19 +44,13 @@ Run the remaining commands from the repository root. Inference defaults to `cuda
 
 ### 2. Download the reconstruction assets
 
-**Download the three Soccer4D files.** All project release assets are hosted in the [Soccer4D Google Drive folder](https://drive.google.com/drive/folders/1oxBWjVeRZTNkafQ44z5cCdevAW8G9NPA?usp=drive_link) (the three required files are under `required/`). Create the target folders first, then download and place them at the paths below.
+**Download the perception model.** Create the directories below and save the [Soccer4D checkpoint](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) as `weights/soccer_yolo_unified.pt`.
 
 ```bash
-mkdir -p weights assets/appearance
+mkdir -p weights/pnlcalib assets/smplx
 ```
 
-| Soccer4D file | Save under the repository root |
-| --- | --- |
-| [soccer_yolo_unified.pt](https://drive.google.com/file/d/1rlKYQu2JzWkNLuw6zqclE36u8lONZJHI/view?usp=drive_link) — joint model for detection, player meshes and ball height | `weights/soccer_yolo_unified.pt` |
-| [smplx_pbr_mesh.bin](https://drive.google.com/file/d/10jA_dFTBmqlo6VgycwQP1DBS0HVqmPUv/view?usp=drive_link) — player PBR mesh | `assets/appearance/smplx_pbr_mesh.bin` |
-| [kit_template.png](https://drive.google.com/file/d/1a4WJgsNBesk9FXg3DwUNy4792HfnVgur/view?usp=drive_link) — base player kit template | `assets/appearance/kit_template.png` |
-
-**Get the remaining files from their original providers.** The commands below download the two single-view calibration models and the recommended mean parameters. The SMPL-X body model requires a separate login.
+**Get the remaining files from their providers.** Sign in to SMPL-X and extract the neutral model to the path in the table. The commands below download the calibration weights and mean parameters.
 
 | Source | What to download | Destination |
 | --- | --- | --- |
@@ -65,12 +59,17 @@ mkdir -p weights assets/appearance
 | [OpenMMLab](https://github.com/open-mmlab/mmhuman3d/blob/main/docs/getting_started.md) | [Mean pose and shape](https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz) (recommended) | `assets/smpl_mean_params.npz` |
 
 ```bash
-mkdir -p weights/pnlcalib assets/smplx
 PNL=https://github.com/mguti97/PnLCalib/releases/download/v1.0.0
 curl -fL "$PNL/SV_kp" -o weights/pnlcalib/SV_kp
 curl -fL "$PNL/SV_lines" -o weights/pnlcalib/SV_lines
 curl -fL https://openmmlab-share.oss-cn-hangzhou.aliyuncs.com/mmhuman3d/models/smpl_mean_params.npz \
   -o assets/smpl_mean_params.npz
+```
+
+**Build the default player.** Run this once from the repository root. It reads your local `SMPLX_NEUTRAL.npz` and writes `assets/appearance/smplx_pbr_mesh.bin`. The [unbranded kit template](web_template/kit_template.png) ships with the code. The default replay needs no portraits or jersey photos.
+
+```bash
+python scripts/build_player_mesh.py
 ```
 
 <details>
@@ -80,7 +79,7 @@ Run this from the repository root. It prints only missing or empty files. To ver
 
 ```bash
 for file in weights/soccer_yolo_unified.pt weights/pnlcalib/{SV_kp,SV_lines} \
-            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/{smplx_pbr_mesh.bin,kit_template.png}
+            assets/smplx/SMPLX_NEUTRAL.npz assets/appearance/smplx_pbr_mesh.bin web_template/kit_template.png
 do
   test -s "$file" || echo "Missing or empty: $file"
 done
@@ -88,7 +87,7 @@ done
 
 </details>
 
-See [docs/ASSETS.md](docs/ASSETS.md#public-download-checklist) for the complete public download checklist, including optional [Blender rendering assets](#render-a-replay) (`face_library/` and stadium textures) and the [optional 2D pose model](docs/ASSETS.md#optional-2d-pose-model) for pose comparison. A standard YOLO checkpoint cannot replace the Soccer4D joint model. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
+See the [asset checklist](docs/ASSETS.md#public-download-checklist) and [player appearance guide](docs/ASSETS.md#player-appearance). Use the Soccer4D checkpoint for joint prediction. [Training datasets](docs/DATASETS.md) are only needed for training or evaluation.
 
 ### 3. Reconstruct in Chat (recommended)
 
@@ -171,7 +170,7 @@ python scripts/render_webgl.py --web-dir outputs/clip/web --out-mp4 outputs/clip
 <details>
 <summary>Render both Blender versions</summary>
 
-Install Blender 4.2 and FFmpeg. This example uses GPU 0 and the [appearance upgrade](scripts/upgrade_appearance.py), which also needs the [face textures from pack 03](docs/ASSETS.md#player-appearance) (**External link pending**). Download the World Cup boards and stands from the website repository below, or [extract pack 04](docs/ASSETS.md#stadium-textures) if you already have it.
+Install Blender 4.2 and FFmpeg. This example uses GPU 0, downloads the stadium textures and prepares the player mesh and textures on a copy of the replay. See [player appearance](docs/ASSETS.md#player-appearance) to customize the default kits.
 
 ```bash
 mkdir -p assets/stadium
