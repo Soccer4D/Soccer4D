@@ -202,4 +202,6 @@ python -m pip install -e ".[dev]"
 python -m pytest -q -rs tests/
 ```
 
-The original Soccer4D code is available under the [MIT License](LICENSE). [Third-party components](third_party/README.md) retain their own licenses, including [PnLCalib](third_party/PnLCalib/LICENSE) and [ball3d](third_party/ball3d/LICENSE). Model weights, SMPL-X data, textures and broadcast footage have separate terms. Review the [distribution boundaries](docs/DATASETS.md#distribution-boundaries) before sharing assets or results.
+The original Soccer4D code is available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the other parties it defines. Other users may use the code commercially under the license terms. Earlier MIT grants remain in effect.
+
+[Third-party components](third_party/README.md) retain their own licenses, including [PnLCalib](third_party/PnLCalib/LICENSE) and [ball3d](third_party/ball3d/LICENSE). Model weights, SMPL-X data, textures and broadcast footage have separate terms. Review the [distribution boundaries](docs/DATASETS.md#distribution-boundaries) before sharing assets or results.

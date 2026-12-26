@@ -195,4 +195,6 @@ python -m pip install -e ".[dev]"
 python -m pytest -q -rs tests/
 ```
 
-Soccer4D 原创代码采用 [MIT 许可证](LICENSE)。[第三方组件](third_party/README.md)按各自的许可证使用，包括 [PnLCalib](third_party/PnLCalib/LICENSE) 和 [ball3d](third_party/ball3d/LICENSE)。模型权重、SMPL-X 数据、贴图和转播画面有各自的使用条款。分发素材或结果前，请查阅[分发范围说明](docs/DATASETS.md#distribution-boundaries)。
+Soccer4D 原创代码采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及该条款界定的其他主体排除在授权范围之外。其他用户可在遵守许可条款的前提下商用。此前已授予的 MIT 许可仍然有效。
+
+[第三方组件](third_party/README.md)按各自的许可证使用，包括 [PnLCalib](third_party/PnLCalib/LICENSE) 和 [ball3d](third_party/ball3d/LICENSE)。模型权重、SMPL-X 数据、贴图和转播画面有各自的使用条款。分发素材或结果前，请查阅[分发范围说明](docs/DATASETS.md#distribution-boundaries)。
