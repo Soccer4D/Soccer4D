@@ -11,11 +11,7 @@
 
 **Soccer4D turns a single broadcast clip into a 3D replay you can explore over time.** It estimates the ball’s path and each player’s position and body pose in the same pitch coordinates. Pause at a shot, rotate behind the striker, and check where the ball was relative to the kicking foot. The broadcast and the 3D scene stay on the same frame.
 
-<p align="center">
-  <a href="https://soccer4d.github.io/#motion"><img width="32%" alt="Player poses during a volley" src="https://soccer4d.github.io/replay/lab/pose.jpg"></a>
-  <a href="https://soccer4d.github.io/#trajectory"><img width="32%" alt="3D ball flight above the pitch" src="https://soccer4d.github.io/replay/lab/flight.jpg"></a>
-  <a href="https://soccer4d.github.io/#interactive-examples"><img width="32%" alt="Replay from behind the player" src="https://soccer4d.github.io/replay/lab/orbit.jpg"></a>
-</p>
+/home/duankaiwen/code/Soccer4D/outputs/readme_videos/di_maria_4d_en_1080p_github.mp4
 
 **Try it in your browser.** Open [the volley at frame 114](https://soccer4d.github.io/?scene=2&frame=114&camera=orig#interactive-examples). Step through the contact, then drag the 3D view to see the spacing between players. Explore [3D player meshes](https://soccer4d.github.io/#motion) or scrub the [ball-height curve](https://soccer4d.github.io/#trajectory) to track a high pass during a counterattack. All four examples run in a WebGL2 browser without installing models.
 
