@@ -35,6 +35,7 @@ from soccer_recon.reconstruction.player_pose_engine import (
     track_scene_actors,
 )
 from soccer_recon.calibration.camera_ball_refiner import load_frame_records, refine_sequence_dir
+from soccer_recon.reconstruction.crowd_ball_recovery import recover_airborne_ball_gaps
 from soccer_recon.reconstruction.trajectory_review import sustained_heights
 
 
@@ -427,7 +428,15 @@ def _select_balanced_zoom_frames(
         if candidates:
             _add([(candidates[len(candidates) // 2], "height?")])
 
-    # Round 1: prioritize kicks and bounces, then missed boundaries.
+    # Round 1: prioritize kicks and bounces, then recovered airborne frames & missed boundaries.
+    rec_fids = ev.get("recovered_fids") or []
+    rec_cands: List[Tuple[int, str]] = []
+    if rec_fids:
+        mid_r = rec_fids[len(rec_fids) // 2]
+        rec_cands.append((mid_r, "recovered"))
+        if len(rec_fids) >= 20:
+            rec_cands.append((rec_fids[len(rec_fids) // 4], "recovered"))
+    _add(_spread_take(rec_cands, 2))
     _add(_spread_take(kick_cands, 3))
     _add(_spread_take(bounce_cands, 3))
     _add(_spread_take(miss_cands, 3))
@@ -528,6 +537,8 @@ def _build_single_vlm_bundle(
     fids = [int(r["frame_id"]) for r in recs]
     ev = _detect_candidate_events(recs, fps)
     ev["sustained_height_priors"] = sustained_heights(recs, fps)
+    rec_mask = np.array([isinstance(r.get("ball_recovered"), dict) for r in recs], dtype=bool)
+    ev["recovered_fids"] = [fids[i] for i in range(N) if rec_mask[i]]
     uvs, hs, near_p = ev["uvs"], ev["hs"], ev["near_p"]
 
     # 1. sheet_overview.jpg (3x3 evenly spaced frames, 1200x675)
@@ -562,6 +573,8 @@ def _build_single_vlm_bundle(
     f_arr = np.asarray(fids)
     ax = axes[0]
     ax.plot(f_arr, uvs[:, 1], "o-", color="#38bdf8", ms=3.2, lw=1.6, label="Ball v (px, inverted: higher=up)")
+    if rec_mask.any():
+        ax.plot(f_arr[rec_mask], uvs[rec_mask, 1], "D", color="#22d3ee", ms=3.6, label="Motion-recovered (air/stands)")
     ax.invert_yaxis()
     for bf in ev["candidate_bounces"]:
         ax.axvline(bf, color="#fb923c", ls="--", lw=1.2)
@@ -708,6 +721,9 @@ def _build_single_vlm_bundle(
         brief["num_chunks"] = num_chunks
         if core_frame_range is not None:
             brief["core_frame_range"] = core_frame_range
+    if ev["recovered_fids"]:
+        rf = ev["recovered_fids"]
+        brief["recovered_airborne_frames"] = [rf[0], rf[-1], len(rf)]
 
     brief_path = out_dir / "llm_brief.json"
     brief_text = json.dumps(brief, ensure_ascii=False, separators=(",", ":"))
@@ -909,7 +925,15 @@ def run_stage_preprocess(
         skip_if_present=not force_refine,
         refine_distortion=True,
     )
-    _, recs = load_frame_records(work_raw_dir)
+    json_paths, recs = load_frame_records(work_raw_dir)
+    if not skip_method2:
+        refine_summary["method3_crowd_ball"] = recover_airborne_ball_gaps(
+            work_raw_dir,
+            recs,
+            fps=fps,
+            json_paths=json_paths,
+            skip_if_present=not force_refine,
+        )
     pack_meta = build_vlm_pack(
         work_dir,
         recs,

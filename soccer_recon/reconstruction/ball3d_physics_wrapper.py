@@ -177,6 +177,9 @@ def parse_frame_camera(rec: Dict[str, Any]) -> Optional[Tuple[np.ndarray, np.nda
 
 def parse_frame_ball_height(rec: Dict[str, Any]) -> Optional[float]:
     """Allow numeric strings from older JSONs, but never propagate NaN into a solver."""
+    rec_ball = rec.get("ball_recovered")
+    if isinstance(rec_ball, dict) and rec_ball.get("replaces_outlier"):
+        return None
     value = (rec.get("ball") or {}).get("height_m")
     if value is None or isinstance(value, bool):
         return None
@@ -187,12 +190,35 @@ def parse_frame_ball_height(rec: Dict[str, Any]) -> Optional[float]:
     return h if math.isfinite(h) else None
 
 
+def _parse_recovered_ball(rec: Dict[str, Any]) -> Optional[Tuple[float, float, float, float]]:
+    rb = rec.get("ball_recovered")
+    if not isinstance(rb, dict):
+        return None
+    uv = rb.get("uv")
+    if not isinstance(uv, (list, tuple)) or len(uv) != 2:
+        return None
+    try:
+        u, v = float(uv[0]), float(uv[1])
+        r_px = float(rb.get("radius_px", 5.0))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(u) and math.isfinite(v)):
+        return None
+    return u, v, max(4.0, 2.0 * r_px), 0.75
+
+
 def parse_frame_ball_2d(rec: Dict[str, Any]) -> Optional[Tuple[float, float, float, float]]:
     """Return (u, v, diam_px, score) of primary detected ball, or None.
 
-    Prefers upfront Method-2 `ball.uv_subpixel` when present and finite; otherwise falls back
-    to `ball.bbox_xyxy` center.
+    Prefers upfront Method-2 `ball.uv_subpixel` when present and finite, falls back to
+    `ball.bbox_xyxy` center, and uses Stage-0 `ball_recovered` when YOLO missed an airborne
+    ball (or emitted an isolated outlier box inside a recovered ballistic arc).
     """
+    rb = rec.get("ball_recovered")
+    if isinstance(rb, dict) and rb.get("replaces_outlier"):
+        parsed = _parse_recovered_ball(rec)
+        if parsed is not None:
+            return parsed
     b = rec.get("ball")
     if isinstance(b, dict) and b.get("bbox_xyxy"):
         x1, y1, x2, y2 = [float(v) for v in b["bbox_xyxy"]]
@@ -211,7 +237,9 @@ def parse_frame_ball_2d(rec: Dict[str, Any]) -> Optional[Tuple[float, float, flo
             if best is None or sc > best[3]:
                 x1, y1, x2, y2 = [float(v) for v in o["bbox_xyxy"]]
                 best = (0.5 * (x1 + x2), 0.5 * (y1 + y2), float(math.hypot(max(x2 - x1, 2.0), max(y2 - y1, 2.0))), sc)
-    return best
+    if best is not None:
+        return best
+    return _parse_recovered_ball(rec)
 
 
 def screen_cameras_robust(

@@ -134,7 +134,7 @@ def run_fitg_from_plan(
     obs = {int(r["frame_id"]): np.asarray(b[:2]) for r in recs if (b := parse_frame_ball_2d(r)) is not None}
     excluded = _filter_2d_ball_outliers(obs, frame_ids, plan_norm)
     physics_recs = [
-        dict(r, ball=None, objects=[o for o in r.get("objects") or [] if o.get("cls") != "ball"])
+        dict(r, ball=None, ball_recovered=None, objects=[o for o in r.get("objects") or [] if o.get("cls") != "ball"])
         if fid in excluded else r for fid, r in zip(frame_ids, recs)
     ]
     phys_out = run_sequence_ball_physics(
