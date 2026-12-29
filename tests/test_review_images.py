@@ -1,8 +1,10 @@
 """Synthetic smoke tests for the offline image-review contract."""
 
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -13,6 +15,68 @@ from soccer_recon.reconstruction import review_images as review
 
 
 class ReviewImagesTest(TestCase):
+    def test_playwright_driver_discovery_and_explicit_overrides(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            driver = root / "driver"
+            (driver / "package").mkdir(parents=True)
+            node = driver / ("node.exe" if os.name == "nt" else "node")
+            node.touch()
+            spec = SimpleNamespace(origin=str(root / "__init__.py"))
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(review.importlib.util, "find_spec", return_value=spec),
+            ):
+                binary, env = review._playwright()
+                self.assertEqual(binary, str(node))
+                self.assertEqual(env["SOCCER_PLAYWRIGHT_PACKAGE"], str(driver / "package"))
+                os.environ.update(SOCCER_PLAYWRIGHT_NODE="custom-node", SOCCER_PLAYWRIGHT_PACKAGE="custom-pw")
+                binary, env = review._playwright()
+                self.assertEqual(binary, "custom-node")
+                self.assertEqual(env["SOCCER_PLAYWRIGHT_PACKAGE"], "custom-pw")
+
+    def test_gait_rechecks_edits_and_auto_peaks_without_interpolation(self):
+        ids = list(range(20, 40))
+        frames = {t: {"cutBefore": t == 30} for t in ids}
+        motion = {
+            t: [{"id": name, "joints": {"pelvis": [0, 0, 1]}} for name in ("a", "b", "c", "d")] for t in ids
+        }
+        motion[22][0]["interpolated"] = True
+        report = {
+            "reviewed_intervals": [{"id": "d", "start": 23, "end": 26}],
+            "alerts": [
+                {"id": name, "frame_id": 28, "start": 27, "end": 29, "severity": score}
+                for name, score in zip("abc", [5, 4, 3], strict=True)
+            ],
+        }
+        jobs = review._gait_jobs([ids], frames, motion, {}, report, 30, set())
+        keys = {(r["frame_id"], r["id"]) for r in jobs}
+        self.assertNotIn((22, "a"), keys)
+        self.assertNotIn((21, "a"), keys)
+        self.assertNotIn((30, "b"), keys)
+        self.assertIn((28, "c"), keys)
+        self.assertTrue(all((t, "d") in keys for t in range(23, 27)))
+
+    def test_gait_bursts_and_crops_reset_on_reused_source_id(self):
+        ids = list(range(21, 31))
+        frames = {t: {"frameId": t, "imageSize": [160, 96], "camera": {}} for t in ids}
+        motion = {
+            t: [{"id": "first" if t < 26 else "second", "sourceId": "a", "joints": {"pelvis": [0, 0, 1]}}]
+            for t in ids
+        }
+        report = {"runs": [{"id": "a", "start": 21, "end": 25}]}
+        jobs = review._gait_jobs([ids], frames, motion, {}, report, 30, set())
+        self.assertEqual([job["frame_id"] for job in jobs], ids[:5])
+        report["runs"].append({"id": "a", "start": 26, "end": 30})
+        jobs = review._gait_jobs([ids], frames, motion, {}, report, 30, set())
+        self.assertEqual([job["frame_id"] for job in jobs], ids)
+        source = np.zeros((96, 160, 3), np.uint8)
+        sizes = {}
+        for t, height in [(25, 75), (26, 20)]:
+            p = dict(motion[t][0], box=[40, 12, 55, 12 + height], joints={})
+            _, row = review._sequence_tile(source, source, frames[t], p, "home", {}, sizes)
+        self.assertEqual(row["crop"][2], 27)
+
     def _dense_fixture(self, base, ids, empty=()):
         web = base / "web"
         web.mkdir(parents=True)
@@ -111,6 +175,7 @@ class ReviewImagesTest(TestCase):
             self.assertEqual([sid for fid, sid in keys if fid == 112], ["p1", "p2"])
             self.assertEqual(brief["unshown_targets"], [[112, "p4"], [112, "p9"]])
             row = rows[keys.index((104, "p1"))]
+            self.assertEqual(row["actor_id"], "p7")
             self.assertEqual({k: row[k] for k in angles}, angles)
             x, y, w, h = row["crop"]
             # Both wrist and toe are outside the detector box but inside the source.

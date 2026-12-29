@@ -39,6 +39,7 @@ from soccer_recon.reconstruction.prompts import (
     merge_chunk_plans,
     validate_and_normalize_plan,
 )
+from soccer_recon.reconstruction.frame_rate import resolve_fps
 from soccer_recon.reconstruction.stage_preprocess import run_stage_preprocess
 from soccer_recon.calibration.camera_ball_refiner import CAMERA_REFINEMENT_VERSION, camera_cache_is_current
 from soccer_recon.reconstruction.stage_reconstruct import (
@@ -822,7 +823,7 @@ def main() -> None:
     ap.add_argument("--frame-start", type=int, default=None)
     ap.add_argument("--frame-end", type=int, default=None)
     ap.add_argument(
-        "--fps", type=float, default=None, help="25 by default for new inputs, inferred for review replay"
+        "--fps", type=float, default=None, help="Defaults to video average, 25 for images/raw records, or the saved rate on replay"
     )
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--issia-ball-height-dir", type=Path, default=None)
@@ -878,6 +879,8 @@ def main() -> None:
     if args.work_dir is None:
         ap.error("--work-dir is required unless --list-models is set")
 
+    if args.review_actor and not (args.visual_review or args.review_base or args.review_bundle):
+        ap.error("--review-actor requires --visual-review or --review-base")
     if args.review_bundle:
         # Even a missing API config or expired provider key must not affect replay.
         result = reproduce(args)
@@ -908,8 +911,9 @@ def main() -> None:
             )
         if (args.work_dir / "web/data.json").exists():
             ap.error("Review this existing reconstruction with --review-base and a fresh --work-dir")
-    if args.fps is None and not args.review_base:
-        args.fps = 25.0
+    if not args.review_base:
+        resume = args.reuse_preprocess and not (args.raw_dir or args.images_dir or args.video)
+        args.fps = resolve_fps(args.fps, video=args.video, work_dir=args.work_dir if resume else None)
 
     prof = resolve_model_profile(
         config_path=args.config,

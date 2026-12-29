@@ -5,7 +5,9 @@ import pytest
 import torch
 from scipy.spatial.transform import Rotation
 
+from soccer_recon.reconstruction.review_stride import motion_segments
 from soccer_recon.reconstruction.visual_review import (
+    _camera_cuts,
     _silhouette_limits,
     _silhouette_loss,
     apply_head_orientations,
@@ -48,6 +50,8 @@ def test_reviewed_head_requires_one_continuous_track():
     lookup = {(k, "p1"): k - 22 for k in range(22, 25)}
     with pytest.raises(ValueError, match="cut"):
         apply_head_orientations(rot, xyz, lookup, {23}, [track])
+    with pytest.raises(ValueError, match="identity"):
+        apply_head_orientations(rot, xyz, lookup, set(), [track], segments=np.array([0, 1, 1]))
     with pytest.raises(ValueError, match="axis"):
         apply_head_orientations(rot, xyz, lookup, set(), [track])
     del lookup[23, "p1"]
@@ -100,6 +104,28 @@ def test_smoothing_never_crosses_a_cut_or_absence():
     ids = ["A"] * 7 + ["B"] * 3
     times = [71, 72, 73, 74, 75, 76, 78, 71, 72, 73]
     np.testing.assert_array_equal(time_neighbors(ids, times, {74}), [[0, 1, 2], [3, 4, 5], [7, 8, 9]])
+
+
+def test_linked_swap_breaks_smoothing_for_only_the_reassigned_tracks():
+    actors = ["A", "B", "C"] * 5
+    times = np.repeat(np.arange(71, 76), 3)
+    links = [{"frame_id": 73, "from": "A", "to": "B"}, {"frame_id": 73, "from": "B", "to": "A"}]
+    segments = motion_segments(actors, times, set(), links)
+    np.testing.assert_array_equal(
+        time_neighbors(segments, times, set()),
+        [[2, 5, 8], [5, 8, 11], [6, 9, 12], [7, 10, 13], [8, 11, 14]],
+    )
+
+
+def test_source_shot_changes_and_reviewed_cuts_are_combined():
+    frames = [
+        {"frameId": 72, "shotId": 2},
+        {"frameId": 73, "shotId": 2, "cutBefore": True},
+        {"frameId": 74, "shotId": 3},
+        {"frameId": 75, "shotId": 3},
+        {"frameId": 76, "shotId": 3},
+    ]
+    assert _camera_cuts(frames, [76]) == {73, 74, 76}
 
 
 def test_inference_and_observation_are_separate():

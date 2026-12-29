@@ -248,7 +248,15 @@ def bound(**kwargs):
 
 
 def test_shared_pose_contract_and_optional_runner_fields(replay):
-    for key in ("head_orientations", "silhouette_bounds", "screen_right_yaw", "解剖左右", "遮挡"):
+    for key in (
+        "head_orientations",
+        "silhouette_bounds",
+        "screen_right_yaw",
+        "解剖左右",
+        "遮挡",
+        "gait",
+        "free_arms",
+    ):
         assert key in REVIEW_SYSTEM_PROMPT
     extra = {"pose_checks": []}
     assert _decode(json.dumps(extra), extra_fields=("pose_checks",)) == extra
@@ -256,6 +264,149 @@ def test_shared_pose_contract_and_optional_runner_fields(replay):
         validate_review(extra, window(), replay)
     with pytest.raises(ValueError, match="Duplicate"):
         _decode('{"pose_checks":[],"pose_checks":[]}', extra_fields=("pose_checks",))
+
+
+def gait(**kwargs):
+    return {
+        "id": "p2",
+        "start": 101,
+        "end": 103,
+        "mode": "stride",
+        "note": "101–103 直线追球",
+        **kwargs,
+    }
+
+
+def test_gait_round_trip_and_undo_from_sparse_detail(tmp_path, replay):
+    rows = [
+        gait(),
+        gait(mode="plant", side="left", note="左鞋沿同一草皮压低"),
+        gait(mode="swing", side="right", note="右袜离地"),
+        gait(mode="free_arms", note="双臂举起"),
+        gait(mode="free", start=104, end=105, note="104 开始急转"),
+    ]
+    raw = {"pose_review": {"gait": rows}}
+    patch = validate_review(json.dumps(raw), window(), replay)
+    assert validate_review(patch, window(), replay) == patch
+    old = merge_reviews([patch], replay)
+    assert old["pose_review"]["gait"] == rows
+    assert old["evidence"]["contacts"] == []
+    assert merge_reviews([patch], replay, previous=old) == old
+    assert write_review(old, tmp_path / "base", tmp_path / "review") == old
+    assert load_review(tmp_path / "review") == old
+    pack = window(102, 107)
+    prompt = json.loads(review_user_prompt(pack, previous=old).split("\n", 1)[1])
+    assert prompt["previous"]["pose_review"]["gait"] == rows[:4]
+    remove = {"gait": [[101, 103, "p2", "plant", "left"], [101, 103, "p2", "free_arms"]]}
+    undo = validate_review({"remove": remove}, pack, replay)
+    changed = merge_reviews([undo], replay, previous=old)
+    assert changed["pose_review"]["gait"] == [rows[0], rows[2], rows[4]]
+    assert old["pose_review"]["gait"] == rows
+    correction = gait(start=102, end=102, mode="swing", side="left", note="102 左鞋已经离地")
+    update = validate_review({"remove": remove, "pose_review": {"gait": [correction]}}, pack, replay)
+    assert merge_reviews([update], replay, previous=old)["pose_review"]["gait"][-1] == correction
+
+
+def test_gait_omission_preserves_legacy_and_explicit_empty_states(replay):
+    legacy = merge_reviews([], replay)
+    patch = validate_review({"pose_review": {"gait": []}}, window(), replay)
+    assert "gait" not in legacy["pose_review"]
+    assert merge_reviews([patch], replay, previous=legacy) == legacy
+    legacy["pose_review"]["gait"] = []
+    assert merge_reviews([], replay, previous=legacy) == legacy
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        gait(start=True),
+        gait(start=101.0),
+        gait(end=100),
+        gait(start=103, end=101),
+        gait(end=104),
+        gait(id="p3"),
+        gait(mode="run"),
+        gait(mode="plant"),
+        gait(mode="swing", side="L"),
+        gait(side="right"),
+        gait(mode="free", side=None),
+        gait(mode="free_arms", side="left"),
+        gait(note=" "),
+        gait(contact=True),
+    ],
+)
+def test_invalid_gait(replay, bad):
+    with pytest.raises(ValueError):
+        validate_review({"pose_review": {"gait": [bad]}}, window(101, 102, 103), replay)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        [101, 103, "p2"],
+        [101, 103, "p2", "swing"],
+        [101, 103, "p2", "plant", "near"],
+        [101, 103, "p2", "stride", "left"],
+        [101, 103, "p3", "stride"],
+        [103, 101, "p2", "stride"],
+        [104, 105, "p2", "stride"],
+    ],
+)
+def test_invalid_gait_removal(replay, bad):
+    with pytest.raises(ValueError):
+        validate_review({"remove": {"gait": [bad]}}, window(102), replay)
+
+
+def test_gait_requires_each_original_observation_and_stable_identity(replay):
+    data = {"pose_review": {"gait": [gait()]}}
+    pack = window(101, 102, 103)
+    with pytest.raises(ValueError, match="absolute"):
+        validate_review(data, window(101, 103), replay)
+    pack["brief"]["pose_sequence"] = [{"id": "p2", "frame_id": t} for t in (101, 103)]
+    with pytest.raises(ValueError, match="comparison"):
+        validate_review(data, pack, replay)
+    pack["brief"]["pose_sequence"].append({"id": "p2", "frame_id": 102})
+    patch = validate_review(data, pack, replay)
+    for event in (
+        {"evidence": {"cuts": [102]}},
+        {"team": {"links": [{"from": "p1", "to": "p2", "frame_id": 102}]}},
+    ):
+        with pytest.raises(ValueError, match="cut|identity"):
+            validate_review({**data, **event}, pack, replay)
+        with pytest.raises(ValueError, match="cut|identity"):
+            merge_reviews([patch, validate_review(event, window(102), replay)], replay)
+    for change in (
+        {"id": "p3"},
+        {"visible": False},
+        {"sourceId": None},
+        {"sourceId": "p3"},
+    ):
+        edited = deepcopy(replay)
+        edited["frames"][1]["players"][1].update(change)
+        with pytest.raises(ValueError):
+            validate_review(data, pack, edited)
+    replay["frames"][1]["cutBefore"] = True
+    with pytest.raises(ValueError, match="cut"):
+        validate_review(data, pack, replay)
+    del replay["frames"][1]
+    with pytest.raises(ValueError):
+        validate_review(data, pack, replay)
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        (gait(), gait(mode="free")),
+        (gait(mode="plant", side="left"), gait(mode="swing", side="left")),
+    ],
+)
+def test_gait_conflicts_at_shared_endpoints_and_across_rounds(replay, a, b):
+    b = dict(b, start=103, end=105)
+    with pytest.raises(ValueError, match="Conflicting gait"):
+        validate_review({"pose_review": {"gait": [a, b]}}, window(), replay)
+    first, second = [validate_review({"pose_review": {"gait": [x]}}, window(), replay) for x in (a, b)]
+    with pytest.raises(ValueError, match="Conflicting gait"):
+        merge_reviews([second], replay, previous=merge_reviews([first], replay))
 
 
 def test_head_tracks_merge_across_windows_and_undo_from_detail(tmp_path, replay):

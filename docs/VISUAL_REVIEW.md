@@ -22,9 +22,9 @@ python scripts/visual_review.py \
 
 If `outputs/chat_clip_reviewed/review_requests/pending.json` exists, the runner is waiting for the agent. Follow [step 5 of the workspace Skill](../.agents/skills/soccer-3d-reconstruction/SKILL.md#5-compare-the-replay-to-the-source-and-refine-it) for each pending window.
 
-1. Read `system.txt`, `prompt.txt` and `brief.json` in the request directory. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **every** `pose_sequence_*.jpg` page.
+1. Read `system.txt`, `prompt.txt` and `brief.json` in the request directory. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **every** `pose_sequence_*.jpg` and `gait_sequence_*.jpg` page.
 2. Write `reply.json` at the listed path. Include [`pose_checks`](#record-pose-checks-and-corrections) whenever the brief lists pose targets, even when no changes are needed. Only use `{}` after inspecting a window with no targets and no edits.
-3. Rerun the same command after each batch. Keep the initial reconstruction, output directory and review settings unchanged. Answer any detail requests and [final verification](#check-the-final-poses). Once the pending list disappears, inspect `review_run.json`, `qa/pose_audit.json` and the final images. Check for `prediction_lock.sha256`.
+3. Rerun the same command after each batch. Keep the initial reconstruction, output directory and review settings unchanged, including any [`--review-actor` flags](#review-walking-running-and-ball-contact). Answer any detail requests and [final verification](#check-the-final-poses). Once the pending list disappears, inspect `review_run.json`, `qa/pose_audit.json`, `qa/gait_audit.json` and the final images. Check for `prediction_lock.sha256`.
 
 ## Resume an interrupted API review
 
@@ -39,11 +39,11 @@ python scripts/api_reconstruct.py \
 
 Omit `--video`, `--images-dir` and `--raw-dir` when resuming. Reuse the original model profile, window size, round count, fitting steps and export options. If you have a standalone initial reconstruction, point `--review-base` to it and choose a new `--work-dir`. A locked result directory cannot serve as the output of a new run.
 
-The checkpoint in `review_requests/config.json` records the inputs, settings and `pose_review_version`. Use a fresh directory if these or the prompts have changed. Keep earlier replies with the run that produced them.
+The checkpoint in `review_requests/config.json` records the inputs, settings, `review_actors` and `pose_review_version`. Repeat any `--review-actor` flags used on the original run. Use a fresh directory if the tracks, settings, review protocol or prompts have changed. Keep earlier replies with the run that produced them.
 
 ### Estimate API usage
 
-Each review window uses one request per correction round. All image pages for the window go in that request. Longer sequences and more players can increase image token costs. The defaults allow up to 60 frames per window, two correction rounds and 260 fitting steps per changed round. For 100 frames, two full rounds use four regular review requests. If the last round changes the fit, final verification can add up to two requests. A round that leaves the solution unchanged ends review early.
+Each review window uses one request per correction round. The request includes the same four overview sheets and all pose and gait pages available in Chat. Longer sequences and more players can increase image token costs. The defaults allow up to 60 frames per window, two correction rounds and 260 fitting steps per changed round. For 100 frames, two full rounds use four regular review requests. If the last round changes the fit, final verification can add up to two requests. A round that leaves the solution unchanged ends review early.
 
 Budget separately for initial planning, the conditional physics check, requested detail windows and retries. Each invalid review reply can trigger one format retry. See `review_run.json` for the actual rounds and `api_usage.json` under `api_calls` for the calls. The `mock` profile exercises the workflow offline and supplies no visual judgments.
 
@@ -63,6 +63,56 @@ The runner selects a player for each frame where possible. It can show several p
 - Compare the hairline, ears, nose and chin with the shoulder line over adjacent frames. Look for a profile turning away or a head tilted down in only the render. Running direction and ball position alone cannot establish head direction or eye gaze.
 - Yellow marks the player's anatomical left and blue the right. Track sleeves, boots and knees from before contact through the follow-through. Check the planted foot, swinging leg, chest direction and which arm passes behind the torso. Re-establish identity after a cut or gap.
 - Where available, `yaw`, `elevation` and `roll` describe the current rendered head in world degrees. `screen_right_yaw` gives the pitch-plane azimuth of camera right. `relative_yaw` subtracts that azimuth from yaw and wraps to `[-180, 180)`. Use these estimates to interpret the image. Blurred or hidden features can still leave the orientation uncertain.
+
+### Review walking, running and ball contact
+
+For continuous comparisons of specific players, add `--review-actor p7 --review-actor p12` to either entry point when starting a visual review. Replace the example IDs with the original tracks from the initial `web/data.json`. After an identity link, use `sourceId` to find the original track. Jersey numbers and playback IDs can differ from those IDs. Without explicit tracks the runner selects up to two short sequences per window plus priority alert peaks. Both modes revisit previous gait edits.
+
+Read `gait_sequence_01.jpg` and subsequent pages left to right, then top to bottom. Each page holds up to 20 groups of five panels. Each group compares one player in one frame. Only the original footage provides independent evidence. Both additional camera views show the fitted model.
+
+| Panel | What to check |
+| --- | --- |
+| Source | Use nearby grass and field markings to account for camera movement. Watch the shoe and pelvis for weight transfer, heel rise, push-off, flight and recovery. |
+| Projected skeleton | Follow the anatomical left and right knees, ankles, toes and wrists across the transition. |
+| Broadcast render | Compare timing, silhouettes and occlusion against the same source crop. |
+| Side render | Check knee lift, heel recovery and the relationship between the forward knee and the opposite arm. |
+| Rear render | Check ankle spacing, toe direction and possible intersections when the legs overlap in the broadcast view. |
+
+Use `brief.gait_views` to locate each player and frame. Inspect both sides of the peaks in `brief.gait_alerts` against the source at normal speed and frame by frame. Allow for side steps, marking, changes of direction and intentional crossovers. Check support, strike, follow-through and the return to running separately. Mark hidden or ambiguous parts `uncertain`. Keep measured joint centers in `pose_review.annotations` and ball contacts in `evidence.contacts`.
+
+Use optional `pose_review.gait` rows to correct motion over an inclusive source interval. Each frame must have an original-camera comparison for the same initial track. Split at cuts, missing frames, identity changes and window boundaries. Cite specific source evidence in `note`.
+
+| `mode` | When to use it | Affected parts in `pose_checks` |
+| --- | --- | --- |
+| `stride` | Ordinary straight walking or running | Legs |
+| `plant` | The specified foot supports the player | Legs |
+| `swing` | The specified foot is visibly off the ground | Legs |
+| `free` | Release ordinary gait constraints during a kick, turn, dive or fall | Arms and legs |
+| `free_arms` | Release arm swing while a moving player signals or celebrates | Arms |
+
+Only `plant` and `swing` take a `side` of `left` or `right`, from the player's perspective. A foot cannot be in both modes in one frame. A confirmed supporting foot can be marked during a kick. Keep `stride` and `free` intervals separate for the same player.
+
+This reply assumes a single target `p7` at frame 25. At frames 23–25 the source shows the right shoe planted and the left knee moving forward, but the rendered right shoe slides.
+
+```json
+{
+  "pose_checks": [
+    {
+      "frame_id": 25, "id": "p7",
+      "head": "ok", "torso": "ok", "arms": "uncertain", "legs": "fix", "occlusion": "ok",
+      "note": "At 23–25 the right shoe stays beside the line as the pelvis advances. The render slides forward. The far wrist is hidden at 25."
+    }
+  ],
+  "pose_review": {
+    "gait": [
+      {"id":"p7","start":23,"end":25,"mode":"plant","side":"right","note":"23–25 right boot holds the same spot beside the line."},
+      {"id":"p7","start":23,"end":25,"mode":"swing","side":"left","note":"23–25 left boot lifts clear of the grass as the knee advances."}
+    ]
+  }
+}
+```
+
+To replace a range, mode or side, withdraw the full original key from `previous` in the same reply. For example, `"remove":{"gait":[[23,25,"p7","plant","right"]]}` withdraws the first row above. Use `[start,end,id,mode]` for modes without a side. Editing only the note or splitting an unchanged interval does not count as a correction.
 
 ## Record pose checks and corrections
 
@@ -119,6 +169,25 @@ Check `qa/pose_audit.json` for the individual `checks` and `review_run.json` for
 
 `visible_frames` counts frames with an initial player box, `presented_frames` counts unique frames in the sequence pages and `actor_frames` counts distinct frame and player pairs. Inspect `missing_frames`, `missing_targets`, `needs_fix` and `uncertain`. `verification_windows` counts the extra read-only windows. When there are judgments, `animation_sha256` identifies the reviewed motion. A covered frame can still contain other players who were never selected. Low joint reprojection error alone cannot verify head direction, body orientation or limb identity.
 
+### Check gait coverage
+
+Each round writes `gait_audit.json` alongside its window directories. Inspect `qa/gait_audit.json` for the final animation and `review_run.json` for the `gait_audit` summary. The automated checks flag intervals for visual inspection. They cannot establish that a player moved incorrectly. When available, `qa/qa_gait.jpg` shows one sample page. Use the final round's full sequence pages for the other frames.
+
+- In `summary.by_kind`, `eligible` and `flagged` count player–frame pairs for each check. `intervals` counts uninterrupted stretches. Check `warnings`, `summary.interpolated`, `summary.conflicting_ids` and `summary.mesh_checked` for skipped observations or incomplete mesh checks.
+- In `coverage`, compare `total_alerts`, `alerts_in_briefs` and `peaks_with_five_views`. Some alerts may lack side and rear views or fall outside the brief. For explicitly requested tracks, subtract the number of entries in `missing_requested_views` from `requested_samples` to find how many requested comparisons were shown. `five_view_samples` counts all selected comparisons.
+- In the separate `qa/pose_fit.json` file, `stride.straight_samples` and `stride.arm_samples` count player–frame pairs subject to stride and arm constraints. `plant_feet` and `swing_feet` count individual feet across frames. `torso_resets` counts samples where the solver adjusted a suspect spine rotation before fitting. Verify the motion visually before reporting errors.
+- Report gaps and unresolved intervals by player and source frame. Missing requested views in `brief.unshown_gait` contribute to `missing_targets` in the pose audit. Keep confirmed errors separate from uninspected peaks. Respect the original correction limit across resumes.
+
+To inspect a saved replay without refitting it or requesting model judgments, use the initial and reviewed directories plus a fresh output directory. Substitute actual source track IDs and frame numbers. The command writes comparison pages and a gait report in the new directory. It leaves the saved audits unchanged.
+
+```bash
+python -m soccer_recon.reconstruction.review_images \
+  outputs/chat_clip outputs/chat_clip_reviewed outputs/gait_inspection \
+  --gait --actor-ids p7 p12 --frame-ids 21 22 23 24 25 26 27
+```
+
+For the API example, use `outputs/clip/initial` and `outputs/clip` as the first two arguments. See the [gait checks](../soccer_recon/reconstruction/review_gait.py) and [side and rear rendering](../soccer_recon/reconstruction/review_multiview.py) for details.
+
 ## Reproduce a saved result exactly
 
 Use the matching code revision, a complete review bundle and either the original frames or the matching initial reconstruction. The repository and public demos do not include the inputs needed for exact reproduction.
@@ -149,7 +218,7 @@ Neither command needs an API key. With `--images-dir`, the runner creates an ini
 
 - In the new directory's `review_run.json`, check that `different_files` is empty and every entry in `checked_files` is true. The checks follow `reference_sha256` in `review_bundle/manifest.json`. If the bundle includes a GLB file, leave the default GLB export enabled to verify it.
 - For the API entry point, `api_calls` in `api_usage.json` should be empty. Matching files confirm reproduction. Evaluating 3D accuracy requires a separate assessment.
-- Frozen replay restores the saved pose audit when present. Older bundles may lack this record. A checksum match cannot substitute for visual verification. Start a new review from the initial reconstruction if you need fresh judgments.
+- Frozen replay restores any saved pose and gait audits. Older bundles may lack these records. A checksum match cannot substitute for visual verification. Start a new review from the initial reconstruction if you need fresh judgments.
 - For the API entry point, replace `outputs/replay/web` below with `outputs/replay_api/web`. Open the [local preview](http://127.0.0.1:8739/) on the host running the command and press `Ctrl+C` to stop the server. On a remote machine, forward the port or add `--export-offline-html` during reproduction and download `web/offline_replay.html`. Save the GLB separately.
 
 ```bash
@@ -160,7 +229,7 @@ python -m http.server 8739 --bind 127.0.0.1 --directory outputs/replay/web
 
 Add one of these mutually exclusive options to a reproduction command and choose a new `--work-dir`.
 
-- `--refit-review` reuses saved judgments to fit the player motion and ball trajectory again. It requires the project's SMPL-X assets and defaults to `cuda:0`. Numerical results may change. When a saved pose audit exists, the runner moves it and its comparison images into `qa/prior/`. The new fit still needs visual verification. This option also updates the pitch for bundles with legacy advertising boards.
+- `--refit-review` reuses saved judgments to fit the player motion and ball trajectory again. It requires the project's SMPL-X assets and defaults to `cuda:0`. Numerical results may change. The runner moves any saved pose and gait audits and comparison images into `qa/prior/`. The new fit still needs visual verification. This option also updates the pitch for bundles with legacy advertising boards.
 - `--refresh-pitch` preserves the fitted motion and trajectory. It requires the saved solution, matching source frames, Playwright and Chromium with WebGL2. The runner skips the old hashes for the changed files `web/data.json`, `web/scene.glb` and `web/pitch_rgb.jpg`, verifies the remaining reference files and writes a new bundle. Reproduce that bundle exactly to verify the updated files.
 
 The updated pitch uses grass pixels aligned with the pitch plane. Nearby turf fills occlusions and painted lines. The renderer draws the markings, goals and nets. Inspect the turf edges in `comparison.jpg` for stationary player silhouettes, duplicate lines or leftover graphics. Exact reproduction of a legacy bundle can retain the original GLB geometry to match its checksum.

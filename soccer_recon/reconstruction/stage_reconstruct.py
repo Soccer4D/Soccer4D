@@ -39,6 +39,7 @@ from scipy.spatial.transform import Rotation, Slerp
 import smplx
 import torch
 
+from soccer_recon.reconstruction.frame_rate import resolve_fps
 from soccer_recon.reconstruction.ball3d_physics_wrapper import (
     distort_norm_xy,
     parse_frame_ball_2d,
@@ -1236,7 +1237,7 @@ def run_stage_reconstruct(
     *,
     work_dir: Path,
     plan: Dict[str, Any],
-    fps: float = 25.0,
+    fps: float | None = None,
     run_fitg: bool = True,
     precomputed_fitg_reports: Optional[List[Dict[str, Any]]] = None,
     export_glb: bool = True,
@@ -1245,6 +1246,7 @@ def run_stage_reconstruct(
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     work_dir = work_dir.resolve()
+    fps = resolve_fps(fps, work_dir=work_dir)
     raw_dir = work_dir / "raw_jsons"
     web_dir = work_dir / "web"
     frames_dir = web_dir / "frames"
@@ -1555,7 +1557,7 @@ def main() -> None:
     ap.add_argument("--work-dir", type=Path, required=True)
     ap.add_argument("--plan", type=Path, default=None, help="Path to unified vlm_plan.json (omit with --merge-chunks).")
     ap.add_argument("--merge-chunks", action="store_true", help="Auto-merge vlm_plan_chunk_*.json in --work-dir into vlm_plan.json before running.")
-    ap.add_argument("--fps", type=float, default=25.0)
+    ap.add_argument("--fps", type=float, help="Defaults to the preprocessing pack rate, or 25 if absent")
     ap.add_argument("--fitg-check", action="store_true", help="Write a compact motion review without building the viewer.")
     ap.add_argument("--reflection-reply", type=Path, help="Use a reviewed JSON patch, with the same safeguards as API mode.")
     ap.add_argument("--no-glb", action="store_true", help="Skip exporting glTF 2.0 scene.glb.")
@@ -1564,6 +1566,7 @@ def main() -> None:
     args = ap.parse_args()
 
     work_dir = args.work_dir.resolve()
+    args.fps = resolve_fps(args.fps, work_dir=work_dir)
     if args.merge_chunks or args.plan is None:
         pack_meta_p = work_dir / "vlm_pack/pack_meta.json"
         if not pack_meta_p.is_file():

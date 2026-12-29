@@ -75,16 +75,22 @@ def clip(tmp_path, monkeypatch):
     monkeypatch.setattr(review, "prepare", Mock(side_effect=prepare))
     monkeypatch.setattr(review, "fit", Mock(side_effect=fit))
     monkeypatch.setattr(review, "export", Mock(side_effect=export))
-    monkeypatch.setattr(api, "call_multimodal_api", Mock(side_effect=AssertionError("Unexpected API call")))
     monkeypatch.setattr(
-        api, "run_stage_preprocess", Mock(side_effect=AssertionError("Unexpected inference"))
+        api,
+        "call_multimodal_api",
+        Mock(side_effect=AssertionError("Unexpected API call")),
+    )
+    monkeypatch.setattr(
+        api,
+        "run_stage_preprocess",
+        Mock(side_effect=AssertionError("Unexpected inference")),
     )
 
     def invoke(module, *args):
         monkeypatch.setattr(sys, "argv", [module.__name__, *map(str, args)])
         module.main()
 
-    def run(module=review, rounds=1, destination=out):
+    def run(module=review, rounds=1, destination=out, *, actor=None):
         options = []
         if module is api:
             options = [
@@ -97,6 +103,8 @@ def clip(tmp_path, monkeypatch):
                 "--api-key",
                 "test-placeholder",
             ]
+        if actor:
+            options.extend(["--review-actor", actor])
         invoke(
             module,
             "--review-base",
@@ -227,6 +235,143 @@ def test_chat_requires_pose_checks_and_resumes_read_only_verification(player_cli
     assert read(c.out / "review_run.json")["pose_audit"]["status"] == status
     assert read(c.out / "review_bundle/review/qa/pose_audit.json") == audit
     assert "qa/pose_audit.json" in (c.out / "prediction_lock.sha256").read_text()
+
+
+def test_chat_and_api_share_gait_views_and_freeze_final_audit(player_clip, monkeypatch, tmp_path):
+    from soccer_recon.reconstruction import review_gait, review_multiview
+
+    c = player_clip
+    cmd = (
+        review,
+        "--review-base",
+        c.base,
+        "--work-dir",
+        c.out,
+        "--device",
+        "cpu",
+        "--review-rounds",
+        1,
+        "--review-window",
+        2,
+        "--review-actor",
+        "p7",
+    )
+    span = {"id": "p7", "start": 31, "end": 32}
+    alert = dict(**span, frame_id=31, kind="foot_slide", severity=2, reason="Check support")
+
+    def report(web, *, mesh):
+        assert mesh
+        alerts = [alert] if web == c.base / "web" else []
+        return {
+            "summary": {"actor_frames": 4, "straight_run": 2},
+            "alerts": alerts,
+            "runs": [span],
+            "warnings": [],
+        }
+
+    def render(replay, output, jobs):
+        output.mkdir(parents=True, exist_ok=True)
+        views = {name: output / f"{name}.jpg" for name in ("side", "rear")}
+        for path, value in zip(views.values(), (100, 180), strict=True):
+            assert cv2.imwrite(str(path), np.full((164, 164, 3), value, dtype=np.uint8))
+        return [dict(**job, **views) for job in jobs]
+
+    monkeypatch.setattr(review_gait, "gait_report", Mock(side_effect=report))
+    monkeypatch.setattr(review_multiview, "render_multiview", Mock(side_effect=render))
+    pending = c.root / "pending.json"
+    c.invoke(*cmd)
+    first, second = map(Path, read(pending))
+    assert read(first.parent / "brief.json")["gait_alerts"] == [alert]
+    # Only --review-actor requests the second window, which has neither alerts nor runs.
+    for path, frames in ((first, [31, 32]), (second, [33, 34])):
+        page = path.parent / "gait_sequence_01.jpg"
+        assert cv2.imread(str(page)) is not None
+        assert read(path.parent / "brief.json")["gait_views"] == [
+            {"id": "p7", "frame_id": t, "page": page.name} for t in frames
+        ]
+    reply = _verdict(first.parent)
+    reply["pose_checks"][0]["legs"] = "fix"
+    stride = dict(**span, mode="stride", note="Straight run in frames 31-32.")
+    write(first, {**reply, "pose_review": {"gait": [stride]}})
+    c.invoke(*cmd)
+    assert read(pending) == [str(second)]
+    review_gait.gait_report.assert_called_once()
+    review_multiview.render_multiview.assert_called_once()
+    write(second, _verdict(second.parent))
+    c.invoke(*cmd)
+    assert read(c.out / "pose_review/review.json")["gait"] == [stride]
+    for path in map(Path, read(pending)):
+        write(path, _verdict(path.parent))
+    c.invoke(*cmd)
+
+    audit = c.out / "qa/gait_audit.json"
+    final = read(audit)
+    assert final == read(c.root / "round_final/gait_audit.json")
+    assert final["alerts"] == [] and final["coverage"]["five_view_samples"] == 4
+    assert final["coverage"]["requested_samples"] == 4
+    assert not final["coverage"]["missing_requested_views"]
+    assert final["reviewed_intervals"] == [stride]
+    assert (
+        final["animation_sha256"] == hashlib.sha256((c.out / "web/smplx_anim.bin").read_bytes()).hexdigest()
+    )
+    bundle = c.out / "review_bundle"
+    assert read(bundle / "review/qa/gait_audit.json") == final
+    assert read(bundle / "review/review_requests/round_01/gait_audit.json")["alerts"] == [alert]
+    restored = tmp_path / "frozen"
+    c.invoke(
+        review,
+        "--review-bundle",
+        bundle,
+        "--work-dir",
+        restored,
+        "--images-dir",
+        c.base / "raw_jsons",
+    )
+    lock = f"{hashlib.sha256(audit.read_bytes()).hexdigest()}  qa/gait_audit.json"
+    for folder in (c.out, restored):
+        assert read(folder / "web/qa/gait_audit.json") == read(folder / "qa/gait_audit.json") == final
+        assert lock in (folder / "prediction_lock.sha256").read_text().splitlines()
+    assert review_gait.gait_report.call_count == review_multiview.render_multiview.call_count == 2
+    review.fit.assert_called_once()
+
+    # Send the exact same review through the headless client, including final verification.
+    def respond(*, image_paths, system_prompt, user_text, **kwargs):
+        folder = image_paths[0][0].parent
+        saved = c.root / folder.parent.name / folder.name
+        assert system_prompt == (saved / "system.txt").read_text(encoding="utf-8")
+        assert user_text == (saved / "prompt.txt").read_text(encoding="utf-8")
+        assert {"pose_sequence_01.jpg", "gait_sequence_01.jpg"} <= {p.name for p, _ in image_paths}
+        for image, _ in image_paths:
+            assert image.read_bytes() == (saved / image.name).read_bytes()
+        return (saved / "reply.json").read_text(encoding="utf-8"), {}
+
+    api.call_multimodal_api.side_effect = respond
+    automatic = tmp_path / "api"
+    c.run(api, destination=automatic, actor="p7")
+    assert api.call_multimodal_api.call_count == 4
+    assert read(automatic / "pose_review/review.json")["gait"] == [stride]
+    assert read(automatic / "review_bundle/review/qa/gait_audit.json") == final
+
+
+@pytest.mark.parametrize("module", [review, api])
+def test_invalid_review_actor_rejected_before_rendering(player_clip, module):
+    with pytest.raises(ValueError, match="Unknown original track"):
+        player_clip.run(module, actor="unknown")
+    review_images.capture_frames.assert_not_called()
+    api.call_multimodal_api.assert_not_called()
+
+
+def test_api_rejects_actor_selection_without_a_visual_pass(clip, capsys):
+    with pytest.raises(SystemExit):
+        clip.invoke(api, "--work-dir", clip.out, "--review-actor", "p7")
+    assert "--review-actor requires" in capsys.readouterr().err
+    api.run_stage_preprocess.assert_not_called()
+
+
+@pytest.mark.parametrize("module", [review, api])
+def test_no_new_actor_selection_for_frozen_exports(clip, module):
+    with pytest.raises(ValueError, match="--review-actor"):
+        clip.invoke(module, "--work-dir", clip.out, "--review-actor", "p7", "--review-bundle", clip.base)
 
 
 def test_api_rejects_repeated_missing_pose_checks_without_caching(player_clip):

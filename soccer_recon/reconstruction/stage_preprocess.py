@@ -22,6 +22,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from soccer_recon.reconstruction.frame_rate import resolve_fps
 from soccer_recon.reconstruction.ball3d_physics_wrapper import (
     detect_passive_segments,
     parse_frame_ball_2d,
@@ -123,6 +124,8 @@ def _run_unified_inference_if_needed(
         use_ensemble=(issia_ball_height_dir is None),
         enable_mesh=True,
     )
+    # The causal ball features use this rate for per-frame time deltas.
+    engine.fps = fps
     if issia_ball_height_dir is not None and (issia_ball_height_dir / "ensemble_selection.json").is_file():
         ens_meta = json.loads((issia_ball_height_dir / "ensemble_selection.json").read_text(encoding="utf-8"))
         heads = nn.ModuleList()
@@ -869,7 +872,7 @@ def run_stage_preprocess(
     video_path: Optional[Path] = None,
     frame_start: Optional[int] = None,
     frame_end: Optional[int] = None,
-    fps: float = 25.0,
+    fps: float | None = None,
     device: str = "cuda:0",
     issia_ball_height_dir: Optional[Path] = None,
     skip_method1: bool = False,
@@ -883,8 +886,7 @@ def run_stage_preprocess(
     t0 = time.perf_counter()
     work_dir = work_dir.resolve()
     work_raw_dir = work_dir / "raw_jsons"
-    if not math.isfinite(fps) or fps <= 0:
-        raise ValueError("fps must be positive")
+    fps = resolve_fps(fps, video=video_path)
 
     if raw_dir is not None:
         _copy_or_link_existing_raw(raw_dir.resolve(), work_raw_dir, frame_start, frame_end)
@@ -931,7 +933,7 @@ def main() -> None:
     ap.add_argument("--video", type=Path, default=None, help="Input video file .mp4/.avi (runs infer_unified + PnLCalib).")
     ap.add_argument("--frame-start", type=int, default=None)
     ap.add_argument("--frame-end", type=int, default=None)
-    ap.add_argument("--fps", type=float, default=25.0)
+    ap.add_argument("--fps", type=float, help="Defaults to video average, or 25 for images and raw records")
     ap.add_argument("--device", type=str, default="cuda:0")
     ap.add_argument("--issia-ball-height-dir", type=Path, default=None, help="Optional ISSIA BallHeightHead ensemble dir.")
     ap.add_argument("--skip-method1", action="store_true")

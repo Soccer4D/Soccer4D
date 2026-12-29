@@ -50,6 +50,17 @@ def test_focus_keeps_the_shot_boundary_and_follows_the_saving_keeper(tmp_path, s
     assert "触球" in events[45, "p8"][0]
 
 
+def test_gait_edits_trigger_review_including_neighbours_but_not_across_cut(tmp_path, scene):
+    source, _, _ = scene
+    (tmp_path / "web").mkdir()
+    write(tmp_path / "web/data.json", source)
+    write(tmp_path / "vlm_plan.json", {})
+    gait = {"id": "p8", "mode": "stride", "start": 44, "end": 46, "note": "沿边线直跑"}
+    focus, events = pose_focus(tmp_path, tmp_path, {"pose_review": {"gait": [gait]}})
+    assert focus == {t: ["p8"] for t in range(43, 47)}
+    assert all("复查步态" in events[t, "p8"] for t in range(44, 47))
+
+
 def test_same_actor_needs_a_new_verdict_after_a_cut(scene):
     source, pack, check = scene
     pack["brief"]["cuts"] = [47]
@@ -104,6 +115,69 @@ def test_action_corrections_are_specific_to_actor_body_part_and_prior(scene):
     checked_reply(undo, pack, source, previous=before)
 
 
+@pytest.mark.parametrize(
+    "mode,parts",
+    [
+        ("plant", ["legs"]),
+        ("swing", ["legs"]),
+        ("stride", ["legs"]),
+        ("free_arms", ["arms"]),
+        ("free", ["legs", "arms"]),
+    ],
+)
+def test_gait_fixes_require_matching_change_and_body_part(scene, mode, parts):
+    source, pack, check = scene
+    interval = {
+        "id": "p8",
+        "mode": mode,
+        "start": 43,
+        "end": 45,
+        "note": "43–45 双臂外展，左鞋低",
+    }
+    key = [43, 45, "p8", mode]
+    if mode in ("plant", "swing"):
+        interval["side"] = "left"
+        key.append("left")
+    verdict = {**check, **dict.fromkeys(parts, "fix")}
+    raw = {"pose_checks": [verdict], "pose_review": {"gait": [interval]}}
+    checked_reply(raw, pack, source)
+    for part in set(PARTS) - set(parts):
+        with pytest.raises(ValueError, match=part):
+            checked_reply({**raw, "pose_checks": [{**verdict, part: "fix"}]}, pack, source)
+    undo = {"pose_checks": [verdict], "remove": {"gait": [key]}}
+    checked_reply(undo, pack, source, previous=raw)
+    with pytest.raises(ValueError, match="Missing correction"):
+        checked_reply(undo, pack, source)
+    for edits in (
+        [dict(interval, note="仅改说明")],
+        [dict(interval, end=44), dict(interval, start=45)],
+    ):
+        with pytest.raises(ValueError, match="Missing correction"):
+            checked_reply({**undo, "pose_review": {"gait": edits}}, pack, source, previous=raw)
+    with pytest.raises(ValueError, match="Final verification"):
+        checked_reply(raw, pack, source, final=True)
+
+
+def test_gait_fix_does_not_cover_other_players_or_shots(scene):
+    source, pack, check = scene
+    pack["frame_ids"].extend([47, 48])
+    pack["brief"]["sampled_frames"] = pack["frame_ids"]
+    for name, start in [("p5", 42), ("p8", 47)]:
+        row = {
+            "id": name,
+            "start": start,
+            "end": start + 1,
+            "mode": "stride",
+            "note": "连续直跑",
+        }
+        response = {
+            "pose_checks": [{**check, "legs": "fix"}],
+            "pose_review": {"gait": [row]},
+        }
+        with pytest.raises(ValueError, match="legs"):
+            checked_reply(response, pack, source)
+
+
 def test_detail_request_must_cover_action_and_cannot_repeat(scene):
     source, pack, check = scene
     raw = {"pose_checks": [{**check, "arms": "fix"}], "detail_frames": [47]}
@@ -128,3 +202,24 @@ def test_unshown_actors_and_missing_frames_cannot_pass(scene):
     candidate = {"frame_id": 44, "id": "p5", "joints": {"leftWrist": [135, 40]}}
     with pytest.raises(ValueError, match="original-camera"):
         checked_reply({**raw, "pose_review": {"annotations": [candidate]}}, pack, source)
+
+
+def test_reused_source_id_requires_new_verdict_and_stops_neighbour_expansion(tmp_path, scene):
+    source, pack, _ = scene
+    for row, frame in zip(pack["brief"]["pose_sequence"], source["frames"]):
+        # Reassigned for a single frame and then mapped back to the original player.
+        if row["frame_id"] == 44:
+            row["actor_id"] = "p9"
+            frame["players"][0].update(id="p9", sourceId="p8")
+    add_targets(pack, {})
+    assert [(r["start"], r["end"]) for r in pack["brief"]["pose_targets"]] == [
+        (42, 43),
+        (44, 44),
+        (45, 46),
+    ]
+    (tmp_path / "web").mkdir()
+    write(tmp_path / "web/data.json", source)
+    write(tmp_path / "vlm_plan.json", {})
+    previous = {"evidence": {"contacts": [[43, "p8", "rightFoot"]]}}
+    focus, _ = pose_focus(tmp_path, tmp_path, previous)
+    assert focus == {42: ["p8"], 43: ["p8"]}

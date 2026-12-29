@@ -48,6 +48,7 @@ REVIEW_SYSTEM_PROMPT = (
  },
  "pose_review":{
   "annotations":[{"id":id,"frame_id":f,"joints":{"leftAnkle":[u,v]},"note":动作依据}],
+  "gait":[{"id":id,"start":a,"end":b,"mode":"plant","side":"left","note":连续帧着地依据}],
   "head_orientations":[{"id":id,"keyframes":[[a,yaw_deg,elevation_deg,roll_deg],[b,yaw_deg,elevation_deg,roll_deg]],"note":头脸朝向的图像依据}],
   "silhouette_bounds":[{"id":id,"frame_id":f,"joint":关节名称,"xyxy_px":[左,上,右,下],"note":轮廓或遮挡依据}]
  },
@@ -57,6 +58,8 @@ REVIEW_SYSTEM_PROMPT = (
 flights 仅适用于完整、无中间触碰和跳切、有起止触点的长传。跨窗使用相同的两个全片触点 all_contacts，可超出当前窗口。也可将端点写成 {"frame_id":f,"xyz":[x,y,z]} 来修正端点位置。仅标注本窗画面中的粗定位 image_landmarks 与已确认球可见的 accepted_from_visual_review，供运动差分实测，定位本身不算实测。rejected_from_visual_review 写明难以确认的帧及理由。真画外段保留 offscreen。
 head_orientations 是头脸的世界坐标朝向估计，单位为度。偏航 yaw 从场地 +X 转向 +Y 为正，范围 [-180,180]。仰角 elevation 向上为正，范围 [-90,90]。侧倾 roll 绕面朝方向按右手定则为正，范围 [-180,180]。参考 brief.pose_sequence 中同帧同 ID 的当前 yaw、elevation、roll 与相机的 screen_right_yaw。朝画面右侧的侧脸可从 screen_right_yaw 起估，朝左侧则相差 180 度，结合脸部可见程度和相邻帧确认朝向相机或背离相机。当前值只是模型估计，缺相机依据或头脸不可辨时不要编造角度。
 每条头向轨迹至少两个严格递增的关键帧，包含动作前后过渡。所有关键帧必须在本次 frame_ids 内，全段同一初始 ID 持续出现，不跨切镜、缺帧或换人。同一回复中同人轨迹不可重叠。后续回复或补图可用重叠片段更新同帧关键帧，其余关键帧保留。重做整段时先按 previous 中完整起止帧撤销，再提交修订。
+gait 可选。用原片连续帧的鞋袜、膝盖、重心及相对草皮或白线的位置判断起落，考虑镜头移动。普通直线走跑用 stride，同一脚连续支撑用 plant，有离地证据的摆脚用 swing。仅 plant 和 swing 填 side，按球员自身解剖侧写 left 或 right。同一脚同一帧不可同时支撑和摆动。转身、出脚、扑救、倒地等需要解除普通步态约束的区间用 free，仍在走跑但上肢另有动作时用 free_arms 只释放上身。不要把整段跑动套在特殊动作上，stride 与 free 不能重叠。
+每条 gait 的 start 到 end 含首尾，区间内每帧须在本窗有同一初始 ID 的原机位对照，不跨缺帧、切镜或换人。note 写明可辨的动作与帧号。脚被挡、左右不清时缩短或省略该侧标注，可请求连续细图，禁止按交替节奏或模型姿态编造解剖侧、着地或触球。gait 不代表触球证据。纠正区间、模式或侧别时在同一回复先用 remove.gait 撤销旧键再提交新记录。plant 和 swing 用 [a,b,id,mode,side]，其余用 [a,b,id,mode]，起止帧取 previous 中完整记录。
 silhouette_bounds 为局部轮廓允许范围，原图像素左小于右、上小于下。能定位关节中心时优先用 annotations。局部模板偏移 local_offset_m 默认 [0,0,0]，只可原样选取 brief.silhouette_offsets 中对应关节提供的值。禁止猜测三维偏移或深度。behind_pelvis_m 默认 0，仅在原图明确显示肘或腕被躯干挡在远侧时可选预设 0.1 并在 note 写明依据，该值仅是拟合约束。
 同一键新证据替换旧值，姿势按关节更新。撤销时加顶层 remove 对象，各字段均为键列表。单帧项用帧号，contacts、annotations、links 用 [f,id]，links 的 id 为目标，assignments、occlusion_order、head_orientations 用 [a,b,id]，silhouette_bounds 用 [f,id,关节名] 撤销默认点、[f,id,关节名,local_offset_m] 撤销指定模板点，uncertain、height_guides、flights 用 [a,b]，staff 与 kits 用相应名称。球衣修改和撤销使用 previous.team.assignments 中的原始范围。单独撤销关节把它的像素值设为 null。"""
 )
@@ -73,6 +76,19 @@ def _head_key(track):
 
 def _bound_key(bound):
     return bound["frame_id"], bound["id"], bound["joint"], tuple(bound.get("local_offset_m", [0, 0, 0]))
+
+
+def _gait_key(row):
+    key = row["start"], row["end"], row["id"], row["mode"]
+    return (*key, row["side"]) if "side" in row else key
+
+
+def _gait_mode(mode, side=...):
+    if mode in ("plant", "swing"):
+        if side not in ("left", "right"):
+            raise ValueError("Gait plant and swing need an anatomical side, left or right")
+    elif mode not in ("stride", "free", "free_arms") or side is not ...:
+        raise ValueError("Expected gait mode stride, free or free_arms without a side")
 
 
 def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
@@ -102,6 +118,8 @@ def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
         visible = {"annotations": [x for x in pose["annotations"] if x["frame_id"] in ids]}
         if "silhouette_bounds" in pose:
             visible["silhouette_bounds"] = [x for x in pose["silhouette_bounds"] if x["frame_id"] in ids]
+        if "gait" in pose:
+            visible["gait"] = [x for x in pose["gait"] if any(x["start"] <= f <= x["end"] for f in ids)]
         if "head_orientations" in pose:
             visible["head_orientations"] = [
                 x
@@ -144,11 +162,12 @@ _KEYS = {
     "assignments": lambda x: (x["start"], x["end"], x["id"]),
     "links": lambda x: (x["frame_id"], x["to"]),
     "annotations": lambda x: (x["frame_id"], x["id"]),
+    "gait": _gait_key,
     "head_orientations": _head_key,
     "silhouette_bounds": _bound_key,
     "flights": _span,
 }
-_POSE = ("annotations", "head_orientations", "silhouette_bounds")
+_POSE = ("annotations", "head_orientations", "silhouette_bounds", "gait")
 _EVIDENCE = set(_KEYS) - {"assignments", "links", "flights", *_POSE}
 
 
@@ -245,6 +264,13 @@ class _Window:
             raise ValueError("Reversed frame range")
         return a, b
 
+    def removal_span(self, a, b):
+        """A sparse detail window may undo an entire previously saved interval."""
+        if self.frame(a, global_id=True) > self.frame(b, global_id=True) or not any(
+            a <= t <= b for t in self.local
+        ):
+            raise ValueError("Removal outside window")
+
     def actor(self, name, start, end=None):
         if not isinstance(name, str) or not any(
             start <= i <= (end if end is not None else start) for i in self.seen[name]
@@ -278,6 +304,39 @@ class _Window:
             raise ValueError(f"Actor {name} outside source image at {f}")
         return source
 
+    def _track(self, name, a, b, boundaries, links, label, *, anchors=None):
+        """Require uninterrupted identity. Only head tracks may interpolate between sparse anchors."""
+        if b - a >= len(self.frames):
+            raise ValueError(f"Missing source frames in {label}")
+        if any(a < f <= b for f in boundaries):
+            raise ValueError(f"{label} cannot span a camera cut")
+        if any(x["to"] == name and a < x["frame_id"] <= b for x in links):
+            raise ValueError(f"{label} cannot span an identity change")
+        source = self.pose_actor(name, a)
+        yield a
+        for f in range(a + 1, b + 1):
+            self.frame(f, global_id=anchors is not None)
+            if self.pose_actor(name, f, anchor=anchors is None or f in anchors) != source:
+                raise ValueError(f"{label} cannot span a source identity change")
+            yield f
+
+    def gait(self, intervals, cuts, links):
+        boundaries = self.cuts.union(cuts)
+        states = {}
+        for row in intervals:
+            _object(row, ("id", "start", "end", "mode", "side", "note"), "gait")
+            if not _text(row.get("note", "")):
+                raise ValueError("Describe the source evidence for each gait interval")
+            a, b = self.span(row.get("start"), row.get("end"))
+            name = self.actor(row.get("id"), a)
+            mode = row.get("mode")
+            _gait_mode(mode, row.get("side", ...))
+            for f in self._track(name, a, b, boundaries, links, "Gait"):
+                # Foot observations can accompany normal strides or special actions.
+                # A free upper body can coexist with either leg mode.
+                if mode != "free_arms" and states.setdefault((name, f, row.get("side")), mode) != mode:
+                    raise ValueError(f"Conflicting gait modes for {name} at {f}")
+
     def heads(self, tracks, cuts, links):
         """Validate continuous source tracks even for a sparse selection of detail images."""
         boundaries = self.cuts.union(cuts)
@@ -306,18 +365,8 @@ class _Window:
                 last = f
             a, b = keys[0][0], keys[-1][0]
             name = self.actor(track.get("id"), a)
-            if b - a >= len(self.frames):
-                raise ValueError("Missing source frames in head orientation")
-            if any(a < f <= b for f in boundaries):
-                raise ValueError("Head orientation cannot span a camera cut")
-            if any(x["to"] == name and a < x["frame_id"] <= b for x in links):
-                raise ValueError("Head orientation cannot span an identity change")
             anchors = {row[0] for row in keys}
-            source = self.pose_actor(name, a)
-            for f in range(a, b + 1):
-                self.frame(f, global_id=True)
-                if self.pose_actor(name, f, anchor=f in anchors) != source:
-                    raise ValueError("Head orientation cannot span a source identity change")
+            for f in self._track(name, a, b, boundaries, links, "Head orientation", anchors=anchors):
                 if (f, name) in used:
                     raise ValueError(f"Overlapping head orientations for {name} at {f}")
                 used.add((f, name))
@@ -466,6 +515,7 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
             if uv is not None:
                 ctx.pixel(f, uv)
     ctx.heads(pose.get("head_orientations", []), ev.get("cuts", []), team.get("links", []))
+    ctx.gait(pose.get("gait", []), ev.get("cuts", []), team.get("links", []))
     for row in pose.get("silhouette_bounds", []):
         ctx.bound(row)
     for key, keys in _object(data.get("remove", {}), (*_KEYS, "kits"), "remove").items():
@@ -485,6 +535,14 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
                 if offset:
                     # Frozen bounds may reference templates no longer offered for new evidence.
                     _numbers(offset[0], 3)
+            elif key == "gait":
+                if len(_list(item)) not in (4, 5):
+                    raise ValueError("Expected gait removal [start, end, id, mode, optional side]")
+                a, b, name, mode, *side = item
+                _gait_mode(mode, *side)
+                ctx.removal_span(a, b)
+                ctx.actor(name, a)
+                ctx.actor(name, b)
             elif key in (
                 "assignments",
                 "occlusion_order",
@@ -495,10 +553,7 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
             ):
                 n = 3 if key in ("assignments", "occlusion_order", "head_orientations") else 2
                 a, b, *name = _list(item, n)
-                if ctx.frame(a, global_id=True) > ctx.frame(b, global_id=True) or not any(
-                    a <= t <= b for t in ctx.local
-                ):
-                    raise ValueError("Removal outside window")
+                ctx.removal_span(a, b)
                 if name:
                     ctx.actor(*name, a, b)
                 if key == "head_orientations":
@@ -684,13 +739,14 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
     links = rows("links")
     assignments = rows("assignments")
     pose = {**original.get("pose_review", {}), "annotations": rows("annotations")}
-    for name in ("head_orientations", "silhouette_bounds"):
+    for name in ("head_orientations", "silhouette_bounds", "gait"):
         if values[name] or name in pose:
             pose[name] = list(values[name].values())
-    if pose.get("head_orientations"):
-        # Cuts and identity links can arrive after the orientation evidence in another window.
+    if pose.get("head_orientations") or pose.get("gait"):
+        # Cuts and identity links can arrive after pose evidence in another window.
         ctx = _Window({"frame_ids": xyz_by_frame}, replay)
-        ctx.heads(pose["head_orientations"], ev["cuts"], links)
+        ctx.heads(pose.get("head_orientations", []), ev["cuts"], links)
+        ctx.gait(pose.get("gait", []), ev["cuts"], links)
     team = {
         "links": links,
         "assignments": _expand_kits(assignments, links, replay["frames"], set(ev["cuts"])),

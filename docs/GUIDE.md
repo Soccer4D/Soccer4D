@@ -2,7 +2,9 @@
 
 Follow the [quick start](../README.md#quick-start) to install Soccer4D and download the [models and assets](ASSETS.md). Activate the project environment and run the commands below in Bash from the repository root. Supply your own footage. The repository does not include model weights or precomputed reconstructions.
 
-These examples use frames 0–99 of a 25 fps video, a four-second sequence including both endpoints. Replace `/path/to/clip.mp4`, the frame range and the frame rate with your own values. Use a fresh output directory for each new run.
+These examples use frames 0–99 of a 25 fps video, a four-second sequence including both endpoints. Replace `/path/to/clip.mp4`, the frame range and the frame rate with your own values. Check each video's timestamps, frame count and duration before setting `--fps`. Preserve fractional rates and document any resampling of variable-rate footage. Use a fresh output directory for each new run.
+
+An explicit `--fps` takes priority. If you omit it, preprocessing and the API read the video's average frame rate for `--video` and use 25 fps for `--images-dir` or `--raw-dir`. In Chat, `scripts/reconstruct.py` uses the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted.
 
 | Goal | Where to start |
 | --- | --- |
@@ -41,7 +43,7 @@ python scripts/reconstruct.py --work-dir outputs/chat_clip --fps 25 \
   --plan outputs/chat_clip/vlm_plan.json
 ```
 
-[Review each window](VISUAL_REVIEW.md#review-an-initial-reconstruction-in-chat) of the initial result in `outputs/chat_clip`. Write the reviewed version to a separate directory. Inspect every `pose_sequence_*.jpg` page alongside the four review sheets. For each target in `brief.json`, follow the selected player across the frames and record `pose_checks`. Complete any detail requests and final verification, then inspect the final comparison images and keep the review bundle.
+[Review each window](VISUAL_REVIEW.md#review-an-initial-reconstruction-in-chat) of the initial result in `outputs/chat_clip`. Write the reviewed version to a separate directory. Inspect every `pose_sequence_*.jpg` and `gait_sequence_*.jpg` page alongside the four review sheets. For each target in `brief.json`, follow the selected player across the frames and record `pose_checks`. Complete any detail requests and final verification, then inspect the final comparison images and keep the review bundle.
 
 </details>
 
@@ -90,6 +92,12 @@ Omitting `--visual-review` produces only the initial reconstruction. The `--no-r
 
 For this 100-frame example, two full correction rounds use four review requests. A round with no changes ends review early. If the last round changes the fit, one read-only pass checks the new render in windows with pose targets, adding up to two requests. All image pages for a window travel together and can increase image token costs. Budget separately for planning, conditional physics checks, detail requests and retries. Check `api_usage.json` for actual calls.
 
+## Review walking and running in Chat or API
+
+Both entry points select up to two short sequences per window and additional alert peaks by default. For continuous coverage of specific players, append `--review-actor p7 --review-actor p12` to the Chat visual review command or the API command with `--visual-review`. Replace the examples with the initial track IDs and keep the same flags when resuming. Additional tracks can increase the number of image pages and API costs.
+
+Each `gait_sequence_*.jpg` group shows one player at one source frame in five panels. Start with the original footage, then compare the projected skeleton and the broadcast, side and rear WebGL views. Check the support foot, push-off, recovery and arm swing across consecutive frames. Use the side and rear renders to investigate apparent leg crossings. The source footage provides the evidence for any correction. See [gait checks and edits](VISUAL_REVIEW.md#review-walking-running-and-ball-contact) for examples.
+
 ## Pipeline stages
 
 | Stage | What the pipeline checks | What to inspect |
@@ -99,7 +107,7 @@ For this 100-frame example, two full correction rounds use four review requests.
 | Physics checks | Passive motion spanning at least eight frames and 0.36 seconds between the first and last observations. Adjacent bounces are fitted separately. | Rejected fits, ray-based fallback, reprojection errors and suspected false ground contacts |
 | Initial plan review | The relevant image sheets and brief for flagged segments. The API can make one extra request. | `vlm_plan_before_review.json` if the plan changed |
 | Initial replay | The ball trajectory, SMPL-X poses and kit materials | `web/`, `qa/` and `reconstruct_summary.json` |
-| Visual review | Compare visible ball centers, occlusion, player identities, kits, head direction and limb motion with the updated render. | `review_requests/`, `qa/pose_audit.json`, `review_run.json`, `review_bundle/` and the final `web/` |
+| Visual review | Compare visible ball centers, occlusion, player identities, kits, head direction and gait with the updated render. | `review_requests/`, `qa/pose_audit.json`, `qa/gait_audit.json`, `review_run.json`, `review_bundle/` and the final `web/` |
 
 <details>
 <summary>Interpret the diagnostics</summary>
@@ -113,6 +121,8 @@ For this 100-frame example, two full correction rounds use four review requests.
 **Ground contact.** When reliable detections predict a height of at least 0.9 m for about 0.32 seconds or longer, check for a ground shadow, successive lower bounces or contact with the receiving player's foot. A high prediction alone triggers review. If the images remain ambiguous, use `uncertain_height_ranges` to release the corresponding `straight` and `ground_roll_ranges` constraints. Those frames use the single-reference height weighting while preserving confirmed touches, bounces and neighboring motion constraints.
 
 **Player poses.** A player ID can have multiple actions. Set `event_frame` for a touch and `start` and `end` for its duration. When the kicking side is clear and the ball is within reach, the solver adjusts the hip, knee and ankle while preserving the support foot and pelvis. Spine adjustments control chest orientation. Use `mesh_trust=1` to preserve the predicted pose and `role` to identify a goalkeeper or referee. Inspect `player_pose_summary[].mesh_stats.pose_events` for affected frame counts, distances from the toe to the ball center and reasons for skipped corrections.
+
+**Gait and posture.** During visual review the [stride solver](../soccer_recon/reconstruction/review_stride.py) detects steady forward movement and applies soft constraints on leg spacing, shoe contact and opposite arm swing. It allows both feet to leave the ground during a run. Recorded contacts and special actions can release ordinary stride constraints. Separate [spine checks](../soccer_recon/reconstruction/review_posture.py) limit extreme twisting between the pelvis and chest while allowing the whole body to turn.
 
 **Checking the render.** Compare the source and rendered head close-ups with the full body. Track anatomical left and right across touches, dives and overlaps, including the preceding and following frames. A small joint error can coexist with a reversed face or a swapped support leg. Check any head tilt, sudden turn or possible limb swap against the footage before editing. The [review guide](VISUAL_REVIEW.md#record-pose-checks-and-corrections) explains when to use `head_orientations` or `silhouette_bounds` and how to report uncertainty.
 
@@ -128,7 +138,9 @@ Paths below are relative to `outputs/clip/` in the API example with visual revie
 | `vlm_pack/`, `vlm_plan.json` | Image sheets, numeric briefs, window metadata and the merged plan |
 | `initial/` | Initial replay, summary and review inputs. Preserve any linked files in the original working directory. |
 | `review_requests/`, `review_run.json` | Window inputs, replies, changes per round and review records |
+| `qa/pose_fit.json` | Fitting residuals before and after optimization. The `stride` section records how often the solver applied gait and posture constraints. |
 | `qa/pose_audit.json` | Pose judgments for the final animation, coverage gaps and unresolved issues. The `pose_audit` field in `review_run.json` summarizes them. |
+| `qa/gait_audit.json` | Automated gait alerts and coverage of the final animation. The `gait_audit` field in `review_run.json` summarizes the checks. When available, `qa/qa_gait.jpg` shows a sample page. |
 | `reconstruct_summary.json`, `qa/` | Final statistics and comparison images |
 | `web/` | Reviewed replay, tracks and camera parameters |
 | `review_bundle/`, `prediction_lock.sha256` | Reproduction bundle and checksums of the locked outputs |
@@ -137,6 +149,7 @@ Paths below are relative to `outputs/clip/` in the API example with visual revie
 ## Verification and tests
 
 - Check the [final pose status](VISUAL_REVIEW.md#check-the-final-poses) and the affected frames. Review covers selected players. A `passed` result applies to the displayed targets and cannot establish the accuracy of every player in 3D.
+- Inspect [gait coverage](VISUAL_REVIEW.md#check-gait-coverage) and compare flagged intervals against the source sequence. Report missing views and uninspected alerts separately from confirmed motion errors.
 - Compare the start of each window with the original frames and replay time. Inspect `qa/qa_verify.jpg`, `qa/qa_pose_mesh.jpg` and depth warnings in the viewer. The final summary reports depth warnings, median reprojection error and observation counts. The initial summary includes rejected fits, flight fallbacks and ground-contact conflicts. A small 2D reprojection error alone cannot establish 3D accuracy.
 - Lock predictions before checking ground truth. Match valid in-frame annotations by absolute frame ID and report coverage, paired frame counts and any later exclusions. Filter off-screen extrapolations using the status in `web/tracks.csv` or `ballVisible` in `web/data.json`. The bottom of a player box is a proxy for location. Joint accuracy requires independent pose annotations.
 - Use `--export-offline-html` to generate `web/offline_replay.html`. The reviewed GLB is stored separately at `web/scene.glb`. Use `--no-glb` to skip it. Video export with `--render-videos` requires FFmpeg. The viewer and broadcast-view video use calibrated lens distortion. A standard glTF camera uses pinhole projection. See the [rendering guide](BLENDER_RENDERING.md) for export options.

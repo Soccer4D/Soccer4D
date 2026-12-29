@@ -35,14 +35,12 @@ def _playwright():
     node = env.get("SOCCER_PLAYWRIGHT_NODE")
     if not node and not env.get("SOCCER_PLAYWRIGHT_PACKAGE"):
         pw = importlib.util.find_spec("playwright")
-        folders = []
         if pw and pw.origin:
-            folders.insert(0, Path(pw.origin).parent / "driver")
-        for folder in folders:
-            if (folder / "node").is_file() and (folder / "package").is_dir():
-                node = str(folder / "node")
+            folder = Path(pw.origin).parent / "driver"
+            bundled = folder / ("node.exe" if os.name == "nt" else "node")
+            if bundled.is_file() and (folder / "package").is_dir():
+                node = str(bundled)
                 env["SOCCER_PLAYWRIGHT_PACKAGE"] = str(folder / "package")
-                break
     node = node or shutil.which("node")
     if not node:
         raise RuntimeError(
@@ -89,6 +87,15 @@ def _source_id(player):
     return player.get("sourceId", player["id"])
 
 
+def _gait_observation(player):
+    return (
+        bool(_source_id(player))
+        and not player.get("interpolated")
+        and not str(player.get("poseSource", "")).lower().startswith("interpolat")
+        and player.get("visible") is not False
+    )
+
+
 def _sample(ids, frames, kicks, fps):
     """Select comparison frames. All frames still receive source ball crops."""
     if len(ids) <= 8:
@@ -104,9 +111,7 @@ def _sample(ids, frames, kicks, fps):
     while len(chosen) < 8:
         chosen.add(max(ids, key=lambda i: min(abs(i - s) for s in chosen)))
     # Include short tracks falling between comparison frames for the kit sheet.
-    actors = {
-        i: {_source_id(p) for p in frames[i]["players"] if p.get("box") and _source_id(p)} for i in ids
-    }
+    actors = {i: {_source_id(p) for p in frames[i]["players"] if p.get("box") and _source_id(p)} for i in ids}
     missing = set.union(*actors.values()) - set.union(*(actors[i] for i in chosen))
     while missing:
         extra = max(ids, key=lambda i: len(actors[i] & missing))
@@ -305,9 +310,7 @@ def _pose_tile(source, render, frame, p, kit):
     pelvis = p.get("joints", {}).get("pelvis")
     if pelvis and frame.get("xyz") and frame.get("ballVisible", True):
         ray = np.array(pelvis) - cam["C"]
-        depth = round(
-            float((np.array(pelvis) - frame["xyz"]) @ (ray / max(np.linalg.norm(ray), 1.0e-8))), 3
-        )
+        depth = round(float((np.array(pelvis) - frame["xyz"]) @ (ray / max(np.linalg.norm(ray), 1.0e-8))), 3)
     f = frame["frameId"]
     sid = _source_id(p)
     _text(tile, f"f{f}   {sid}  {kit}     crop {rect[0]},{rect[1]} +{rect[2]}x{rect[3]}")
@@ -402,7 +405,7 @@ def _dense_subjects(ids, frames, motion, plan, focus, actor_ids, fps):
                 continue
             x, y, r, b = p["box"]
             scale = max(r - x, b - y, 1)
-            score = scale / size[1] + (0.08 if sid == previous else 0)
+            score = scale / size[1] + (0.08 if (sid, p["id"]) == previous else 0)
             if uv and f["ballObservation"] != "offscreen":
                 distance = math.hypot(max(x - uv[0], 0, uv[0] - r), max(y - uv[1], 0, uv[1] - b))
                 score += max(0, 1 - distance / scale)
@@ -413,7 +416,7 @@ def _dense_subjects(ids, frames, motion, plan, focus, actor_ids, fps):
         best = max(sorted(seen), key=scores.get)
         if not targets or (not forced and scores[best] >= 0.8):
             targets.add(best)
-        previous = best
+        previous = best, seen[best]["id"]
         selected[fid] = [seen[sid] for sid in sorted(targets)]
     return selected
 
@@ -430,10 +433,11 @@ def _sequence_tile(source, render, frame, p, kit, directions, sizes):
     lo, hi = corners.min(axis=0), corners.max(axis=0)
     span = max(12, float(max(hi - lo)))
     # Zoom out immediately to cover a new limb, zoom in gradually to avoid box jitter.
-    last, old = sizes.get(sid, (None, 0))
+    identity = sid, p["id"], frame.get("shotId")
+    last, old = sizes.get(identity, (None, 0))
     if last == fid - 1 and not frame.get("cutBefore"):
         span = max(span, 0.94 * old)
-    sizes[sid] = fid, span
+    sizes[identity] = fid, span
     center = (lo + hi) / 2
     side = math.ceil(max(max(hi - lo), min(1.32 * span, min(size))))
     rect = [round(v) - side // 2 for v in center] + [side, side]
@@ -468,7 +472,7 @@ def _sequence_tile(source, render, frame, p, kit, directions, sizes):
             0.43,
             _LIME,
         )
-    return tile, dict(frame_id=fid, id=sid, kit=kit, crop=rect, head_crop=close, **angles)
+    return tile, dict(frame_id=fid, id=sid, actor_id=p["id"], kit=kit, crop=rect, head_crop=close, **angles)
 
 
 _GUIDE = {
@@ -639,6 +643,7 @@ def _pack_window(
                 pose_sequence=(
                     "Row-major pages in page order. Each group shows full source, projected skeleton "
                     "(anatomical left yellow, right blue), WebGL, then a head pair (source above WebGL). "
+                    "Use id for review replies. A change in playback actor_id splits an identity track. "
                     "crop and head_crop use native pixels. Angles in degrees are model estimates. "
                     "Compare head yaw to screen_right_yaw, elevation (+up) and roll with the source."
                 ),
@@ -656,6 +661,122 @@ def _pack_window(
     return {"window_id": window_id, "frame_ids": ids, "images": images, "brief": brief}
 
 
+def _gait_jobs(windows, frames, motion, focus, report, fps, actors):
+    """Keep requested subjects or two short bursts and the leading alert peaks per window."""
+    # Key on the source actor. A presentation track can bridge interpolated gaps.
+    valid = {
+        (t, _source_id(p)): p
+        for t in frames
+        for p in motion[t]
+        if _gait_observation(p) and (p.get("joints") or {}).get("pelvis") is not None
+    }
+    # Recheck edits even when a previous peak disappeared after fitting.
+    reviewed = {
+        (t, row["id"])
+        for row in report.get("reviewed_intervals", ())
+        for t in range(row["start"], row["end"] + 1)
+    }
+    radius = max(2, round(0.31 * fps))
+    jobs = set()
+    for ids in windows:
+        allowed = set(ids)
+        # Include ordinary running even in a window without any flagged problems.
+        spans = []
+        for row in [*report.get("alerts", ()), *report.get("runs", ())]:
+            name = row["id"]
+            start, end = max(ids[0], row["start"]), min(ids[-1], row["end"])
+            if start > end:
+                continue
+            peak = row.get("frame_id", (start + end) // 2)
+            center = max(start, min(peak, end))
+            if center not in allowed or (center, name) not in valid:
+                continue
+            weight = row.get("severity", 0.0)
+            priority = (name in focus.get(center, ()), weight, min(end - start, 2 * radius))
+            spans.append((priority, center, name))
+        chosen = {(t, name) for t in ids for name in actors if (t, name) in valid}
+        chosen.update(key for key in reviewed if key[0] in allowed and key in valid)
+        picked = set()
+        for _, center, name in sorted(spans, reverse=True):
+            if actors or len(picked) >= 2:
+                break
+            identity = name, valid[center, name]["id"]
+            if identity in picked:
+                continue
+            picked.add(identity)
+            chosen.add((center, name))
+            for sign in (-1, 1):
+                for k in range(1, radius + 1):
+                    t = center + sign * k
+                    if t not in allowed or (t, name) not in valid:
+                        break
+                    prev = t - sign
+                    if frames[max(prev, t)].get("cutBefore") or frames[t].get("shotId") != frames[prev].get(
+                        "shotId"
+                    ):
+                        break
+                    if valid[t, name]["id"] != valid[prev, name]["id"]:
+                        break
+                    chosen.add((t, name))
+        # Also show peaks for other actors. Keep the prompt and extra view
+        # budget bounded even if the initial solve has hundreds of warnings.
+        peaks = sorted((row for row in spans if row[0][1] > 0), key=lambda r: -r[0][1])
+        for _, t, name in peaks[:16]:
+            focus.setdefault(t, set()).add(name)
+            if not actors:
+                chosen.add((t, name))
+        for t, name in chosen:
+            focus.setdefault(t, set()).add(name)
+        jobs.update(chosen)
+    return [{"frame_id": t, "id": name} for t, name in sorted(jobs)]
+
+
+def _gait_pages(pack, views, cache, base, frames, motion, report):
+    """Keep all five images on one row and reuse the actual original-camera capture."""
+    brief = pack["brief"]
+    ids = set(pack["frame_ids"])
+    depicted = {(p["frame_id"], p["id"]) for p in brief.get("pose_sequence", ())}
+    alerts = [
+        a for a in report.get("alerts", ()) if a["frame_id"] in ids and (a["frame_id"], a["id"]) in depicted
+    ]
+    if alerts:
+        brief["gait_alerts"] = sorted(alerts, key=lambda a: -a["severity"])[:16]
+    rows = sorted((name, t) for t, name in depicted if (t, name) in views)
+    if not rows:
+        return
+    brief["gait_views"] = []
+    brief["guide"] = dict(brief["guide"])
+    brief["guide"]["gait_views"] = (
+        "Compare source, projected bones, original camera, side and rear WebGL, in that order. "
+        "Read row-major. Screen for crossed shins, heel recovery, foot roll and arm drive. "
+        "Only the source is observed. Alerts are hypotheses. Follow gait checks in pose_checks."
+    )
+    directory = pack["images"][0].parent
+    sizes = {}
+    for i in range(0, len(rows), 20):
+        path = directory / f"gait_sequence_{i // 20 + 1:02d}.jpg"
+        tiles = []
+        for name, t in rows[i : i + 20]:
+            p = next(p for p in motion[t] if _source_id(p) == name)
+            frame = frames[t]
+            source = cv2.imread(str(base / "raw_jsons" / Path(frame["image"]).name))
+            original = cv2.imread(str(cache / f"{t}.jpg"))
+            tile, _ = _sequence_tile(source, original, frame, p, p.get("team", ""), {}, sizes)
+            cells = [tile[:, :501]]
+            for angle in ("side", "rear"):
+                view = cv2.imread(str(views[t, name][angle]))
+                if view is None or view.shape[:2] != (164, 164):
+                    raise ValueError(f"Missing {angle} view of {name} at {t}")
+                cell = _pad(188, 167)
+                cell[24:, :164] = view
+                _text(cell, angle.upper(), color=_LIME)
+                cells.append(cell)
+            tiles.append(np.hstack(cells))
+            brief["gait_views"].append({"id": name, "frame_id": t, "page": path.name})
+        _grid(path, "GAIT    SOURCE   /   JOINTS   /   ORIGINAL CAMERA   /   SIDE   /   REAR", tiles, 2)
+        pack["images"].append(path)
+
+
 def make_review_pack(
     base: Path,
     replay: Path,
@@ -665,6 +786,7 @@ def make_review_pack(
     frame_ids: Sequence[int] | None = None,
     actor_ids: Sequence[str] | None = None,
     dense: bool = False,
+    gait: dict | None = None,
     focus: Mapping[int, Sequence[str]] | None = None,
 ) -> list[dict]:
     """Review the initial or revised replay against the *initial* source JPEGs.
@@ -673,6 +795,7 @@ def make_review_pack(
     Supplying actor_ids focuses pose sheets on those initial track IDs.
     Dense mode adds full-body, joint and head comparisons for every frame with
     a visible track. focus lists mandatory initial IDs for individual frames.
+    Pass a gait report to add side and rear views and populate its coverage.
     """
     base, replay, output = map(Path, (base, replay, output))
     web = _web(replay)
@@ -696,7 +819,23 @@ def make_review_pack(
     contacts = [{"frame_id": fid, "xyz": initial[fid].get("xyz")} for fid in kicks]
     windows = _windows(frames, frames_per_window, frame_ids)
     samples = [ids if frame_ids is not None else _sample(ids, frames, kicks, fps) for ids in windows]
-    focus = focus or {}
+    focus = {t: set(names) for t, names in (focus or {}).items()}
+    jobs = []
+    requested = set()
+    if gait is not None:
+        if not dense:
+            raise ValueError("Multiview gait checks need dense review")
+        actors = set(actor_ids or ())
+        requested = {
+            (t, _source_id(p))
+            for window in windows
+            for t in window
+            for p in initial[t]["players"]
+            if _source_id(p) in actors and _gait_observation(p)
+        }
+        for t, name in requested:
+            focus.setdefault(t, set()).add(name)
+        jobs = _gait_jobs(windows, frames, motion, focus, gait, fps, actors)
     sequence = None
     directions = {}
     if dense:
@@ -713,7 +852,7 @@ def make_review_pack(
         captures = {fid for group in samples for fid in group}
         captures.update(sequence or {})
         capture_frames(replay, cache, sorted(captures))
-        return [
+        packs = [
             _pack_window(
                 base,
                 output,
@@ -735,6 +874,35 @@ def make_review_pack(
             )
             for i, (ids, group) in enumerate(zip(windows, samples), 1)
         ]
+        if gait is not None:
+            from .review_multiview import render_multiview
+
+            shown = {(r["frame_id"], r["id"]) for pack in packs for r in pack["brief"]["pose_sequence"]}
+            jobs = [row for row in jobs if (row["frame_id"], row["id"]) in shown]
+            views = {(r["frame_id"], r["id"]): r for r in render_multiview(replay, cache / "views", jobs)}
+            if set(views) != {(r["frame_id"], r["id"]) for r in jobs}:
+                raise ValueError("Missing a requested multiview comparison")
+            missing = [list(k) for k in sorted(requested - views.keys())]
+            for pack in packs:
+                _gait_pages(pack, views, cache, base, frames, motion, gait)
+                gaps = [k for k in missing if k[0] in pack["frame_ids"]]
+                if gaps:
+                    pack["brief"]["unshown_gait"] = gaps
+                path = pack["images"][0].parent / "brief.json"
+                path.write_text(
+                    json.dumps(pack["brief"], ensure_ascii=False, allow_nan=False), encoding="utf-8"
+                )
+            alerts = gait.get("alerts", ())
+            gait["coverage"] = {
+                "requested_actors": sorted(actors),
+                "requested_samples": len(requested),
+                "missing_requested_views": missing,
+                "five_view_samples": len(views),
+                "alerts_in_briefs": sum(len(p["brief"].get("gait_alerts", ())) for p in packs),
+                "total_alerts": len(alerts),
+                "peaks_with_five_views": sum((a["frame_id"], a["id"]) in views for a in alerts),
+            }
+        return packs
 
 
 def main():
@@ -746,7 +914,23 @@ def main():
     parser.add_argument("--frame-ids", type=int, nargs="+")
     parser.add_argument("--actor-ids", nargs="+")
     parser.add_argument("--dense", action="store_true", help="Add continuous body and head comparisons")
-    packs = make_review_pack(**vars(parser.parse_args()))
+    parser.add_argument(
+        "--gait", action="store_true", help="Include gait audit and actual side and rear views"
+    )
+    options = vars(parser.parse_args())
+    if options["gait"]:
+        from .review_gait import gait_report
+
+        options["dense"] = True
+        options["gait"] = gait_report(_web(options["replay"]), mesh=True)
+    else:
+        options["gait"] = None
+    packs = make_review_pack(**options)
+    if options["gait"] is not None:
+        path = options["output"] / "gait_audit.json"
+        path.write_text(
+            json.dumps(options["gait"], ensure_ascii=False, allow_nan=False, indent=2), encoding="utf-8"
+        )
     for p in packs:
         print(p["window_id"], p["frame_ids"][0], p["frame_ids"][-1], p["images"][0].parent)
 

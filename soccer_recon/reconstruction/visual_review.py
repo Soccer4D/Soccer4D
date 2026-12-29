@@ -22,6 +22,8 @@ from scipy.spatial.transform import Rotation, RotationSpline
 
 from .player_pose_engine import load_canonical_smplx_rig
 from .pose2d_ik import _so3_exp_torch
+from .review_posture import guard_torso, torso_loss
+from .review_stride import build_stride_loss, leg_clearance_loss, motion_segments
 
 JOINTS = [
     "pelvis",
@@ -196,6 +198,15 @@ def time_neighbors(names, times, cuts):
     ).reshape(-1, 3)
 
 
+def _camera_cuts(frames, reviewed):
+    """Keep source shot boundaries in both fitting and replay export."""
+    return set(reviewed).union(
+        f["frameId"]
+        for i, f in enumerate(frames)
+        if f.get("cutBefore") or (i and f.get("shotId") != frames[i - 1].get("shotId"))
+    )
+
+
 def camera_arrays(frames):
     return [np.stack([row["camera"][key] for row in frames]) for key in ("K", "R", "C", "k1")]
 
@@ -281,7 +292,7 @@ def _silhouette_loss(xyz, rotations, cameras, limits):
     return (excess / 1.5).square().sum() + (overlap / 0.025).square().sum()
 
 
-def apply_head_orientations(rotations, xyz, lookup, cuts, tracks):
+def apply_head_orientations(rotations, xyz, lookup, cuts, tracks, *, segments=None):
     """Apply reviewed head directions after fitting positions. All rotations are world-space.
 
     Keyframes specify [source frame, yaw, elevation, roll] in degrees. A neutral
@@ -310,6 +321,8 @@ def apply_head_orientations(rotations, xyz, lookup, cuts, tracks):
         rows = [lookup.get((t, name)) for t in ids]
         if None in rows or used.intersection(rows):
             raise ValueError("Missing or overlapping head orientation observations")
+        if segments is not None and np.any(segments[rows] != segments[rows[0]]):
+            raise ValueError("Head orientation track spans an identity change")
         used.update(rows)
         target = Rotation.from_euler("ZYX", keys[:, 1:] * [1, -1, 1], degrees=True)
         desired = RotationSpline(frames, target)(ids).as_matrix() @ basis
@@ -361,8 +374,14 @@ def fit(base, folder, device, steps):
     def tup(seq, n):
         return ints(np.asarray(seq, dtype=int).reshape(-1, n)).T
 
-    cuts = set(rev["cuts"])
-    prev, mid, nxt = tup(time_neighbors(names, times[ix], cuts), 3)
+    cuts = _camera_cuts(frames, rev["cuts"])
+    team_path = folder / "team/review.json"
+    links = read(team_path).get("links", []) if team_path.is_file() else []
+    segments = motion_segments(names, times[ix], cuts, links)
+    stride_cost, stride_mask, stride_report = build_stride_loss(
+        base, a, times[ix], fps, cuts, rev["contacts"], pose_review, plan, device, segments=segments
+    )
+    prev, mid, nxt = tup(time_neighbors(segments, times[ix], cuts), 3)
     bounces = (set(plan.get("bounce_frames", [])) - set(rev.get("rejected_bounces", []))) | set(
         rev.get("inferred_bounces", [])
     )
@@ -411,6 +430,8 @@ def fit(base, folder, device, steps):
     # Use the previous solution as a soft regularizer during fitting.
     prev_local = init.clone()
     prev_local[:, 1:] = init[:, parents[1:]].transpose(2, 3) @ init[:, 1:]
+    native, prev_prior, guarded_count = guard_torso(native, prev_local)
+    stride_report["torso_resets"] = guarded_count
 
     seed = native
     increment = native.new_zeros((len(ro), 22, 3), requires_grad=True)
@@ -510,13 +531,12 @@ def fit(base, folder, device, steps):
             0.15,
         ]
     )
-    # Review points override uncertain joint evidence locally, never across a cut.
-    shot = np.cumsum(np.isin(times, list(cuts)))
+    # Spread confidence only within the same uninterrupted physical track.
     evidence = np.zeros((len(ro), 22))
     for n, j, _ in notes:
         for f in range(times[ix[n]] - round(0.16 * fps), times[ix[n]] + round(0.16 * fps) + 1):
             q = lookup.get((f, names[n]))
-            if q is not None and shot[ix[q]] == shot[ix[n]]:
+            if q is not None and segments[q] == segments[n]:
                 evidence[q, j] = max(
                     evidence[q, j], np.exp(-0.5 * ((f - times[ix[n]]) / (0.065 * fps)) ** 2)
                 )
@@ -600,15 +620,18 @@ def fit(base, folder, device, steps):
             skin = skin + _silhouette_loss(j, g, player_cam, limits)
         rot = ((local - native).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 4)).sum()
         rot += (
-            (local - prev_local).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 2.8)
+            (local - prev_prior).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 2.8)
         ).sum()
         spatial = (shift / 0.28).square().sum() + (
             (local[:, [4, 5], :, 0] - seed[:, [4, 5], :, 0]) / 0.15
         ).square().sum()
+        spatial = spatial + leg_clearance_loss(j) + torso_loss(g)
         support = j[:, :, 2] - ground
         floor = (support.amin(-1).clamp_max(0) / 0.009).square().sum() + (
-            support.amin(-1).clamp_min(0) / 0.050
+            support.amin(-1).clamp_min(0) * (1 - stride_mask) / 0.050
         ).square().sum()
+        if stride_cost is not None:
+            floor = floor + stride_cost(g, j, local)
         smooth = (accel(j, prev, mid, nxt) / (0.037 * (50 / fps) ** 1.5)).square().sum() * 0.32
         smooth += (accel(g, prev, mid, nxt) / (0.18 * (50 / fps))).square().sum() * 0.29
         smooth += ((j[prev, 0] - j[mid, 0]) / 0.24).square().sum()
@@ -689,14 +712,16 @@ def fit(base, folder, device, steps):
                     )
                 },
             }
+        report["stride"] = stride_report
         write(folder / "qa/pose_fit.json", report, True)
         rotations = g.cpu().numpy()
         positions = j.cpu().numpy()
         apply_head_orientations(
-            rotations, positions, lookup, cuts, pose_review.get("head_orientations", [])
+            rotations, positions, lookup, cuts, pose_review.get("head_orientations", []), segments=segments
         )
         np.savez(
             folder / "work/solution.npz",
+            cuts=np.asarray(sorted(cuts), dtype=np.int64),
             R=rotations,
             xyz=positions,
             uv=pr.cpu().numpy(),
@@ -936,6 +961,9 @@ def export(
                 _generate_pbr_kits(Path(tmp), {**kits, basic: kits[key]})
                 shutil.copyfile(Path(tmp) / f"kit_{basic}.png", web / f"kit_{key}.png")
     meta, frames = data["meta"], data["frames"]
+    # Pre-gait bundles used only the reviewed cuts. Preserve those frozen exports.
+    if "cuts" in sol:
+        rev["cuts"] = sol["cuts"].tolist()
     meta["hasGlb"] = bool(glb and not fast)
     app, actors, motion, filled = pack_people(base, folder, frames, sol, rev, kits)
     ids = [f["frameId"] for f in frames]

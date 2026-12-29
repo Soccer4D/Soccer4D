@@ -21,6 +21,9 @@ dependencies = {file = ["requirements.txt"]}
 [tool.setuptools.packages.find]
 include = ["soccer_recon*"]
 
+[tool.setuptools.package-data]
+"soccer_recon.reconstruction" = ["*.cjs"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"

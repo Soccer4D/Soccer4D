@@ -3,7 +3,7 @@ name: soccer-3d-reconstruction
 description: >-
   Reconstruct a monocular soccer video or frames into a calibrated 3D ball trajectory,
   clothed SMPL-X players, real pitch and interactive WebGL2 replay. Supports direct
-  Chat and API planning, visual comparison of real renders, and exact replay of a saved review.
+  Chat and API planning, frame-by-frame gait review from multiple views, and exact replay of a saved review.
 ---
 
 # Soccer 3D reconstruction
@@ -14,13 +14,13 @@ description: >-
 - Run Stage 0 before planning. Start each window with the four compact sheets and numeric brief. After the first build, inspect synchronized source and rendered sequences in every window, using full-resolution crops where necessary. Read large numeric mesh arrays in code.
 - Never read ground truth, including calibration or position CSVs, during prediction or visual review. Lock the plan and outputs before scoring. Keep post-hoc exclusions separate.
 - Use Solution 2 PBR with kit colours sampled from the images. Initialize the template with native SMPL-X rotations and refine individual joints against visible landmarks and silhouettes. Keep the bone lengths fixed. Do not introduce an additional pose model.
-- Use absolute source frame IDs, inclusive bounds and the requested fps everywhere. Frame zero of playback corresponds to the first requested source frame.
+- Use absolute source frame IDs, inclusive bounds and the requested fps everywhere. If the rate is unspecified, check each video's timestamps, frame count and duration. Preserve fractional rates and document any resampling of variable-rate footage. Frame zero of playback corresponds to the first requested source frame.
 - Only run Fit-g on passive arcs or rolls with **at least 8 frames and (end − start) / fps ≥ 0.36**. Split each bounce. Leave short hops, active touches, held balls and unsupported gaps out of Fit-g.
 - Inspect `qa/qa_verify.jpg` before reporting completion. Report uncertain depth and missed coverage even when the image reprojection error is small.
 
 ## Select the requested run
 
-For an **exact replay** of a reviewed result, use the saved bundle and original JPGs. Skip new perception, planning and visual judgments. Use a fresh `W`. The API module accepts the same replay flags without loading model credentials. Only add `--refit-review` if the user wants to solve again using the saved judgments. See [the replay guide](../../../docs/VISUAL_REVIEW.md) for both entry points. Report any restored pose audit as historical. Older bundles can lack one, and matching hashes alone cannot verify the poses. A refit needs a fresh visual check.
+For an **exact replay** of a reviewed result, use the saved bundle and original JPGs. Skip new perception, planning and visual judgments. Use a fresh `W`. The API module accepts the same replay flags without loading model credentials. Only add `--refit-review` if the user wants to solve again using the saved judgments. See [the replay guide](../../../docs/VISUAL_REVIEW.md) for both entry points. Report any restored pose and gait audits as historical. Older bundles can lack them, and matching hashes alone cannot verify the poses. A refit needs a fresh visual check.
 
 ```bash
 export PYTHONPATH=.
@@ -38,6 +38,8 @@ Check `review_run.json`, all `checked_files` and `different_files`, then go to Q
 
 Run commands from the repository root. Set `W` to a clean output directory, `FPS` to the source rate and `P` to the soccer environment's Python.
 
+An explicit `--fps` takes priority. If omitted, preprocessing and the API read the average rate for `--video` and default to 25 fps for `--images-dir` or `--raw-dir`. The Chat reconstruction stage inherits the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted. Verify that rate before fitting.
+
 ```bash
 export PYTHONPATH=.
 P=python
@@ -49,7 +51,7 @@ FPS=25
   --work-dir "$W"
 ```
 
-- For images without inference JSONs use `--images-dir <DIR>`. For a video use `--video <FILE>`. For raw ISSIA images add `--issia-ball-height-dir outputs/soccer_yolo/ball_height/issia_soccer/clean_temporal_fresh25_hybrid`.
+- For images without inference JSONs use `--images-dir <DIR>`. For a video use `--video <FILE>`. For raw ISSIA images with a BallHeightHead ensemble add `--issia-ball-height-dir <ENSEMBLE_DIR>`.
 - Default planning windows are balanced around 4.5 s with 1 s overlap. For exactly 6 s and 1 s overlap add `--max-chunk-s 6 --chunk-overlap-s 1 --fixed-chunks` to preprocessing or the API command. At 25 fps that gives 150 frames, a 125-frame step and 25 shared frames. Trim only the final window.
 - Stage 0 runs the necessary perception, PnLCalib, pitch-line refinement, subpixel ball centering and global player tracking. Static camera refinement checks radial distortion against held-out chalk and image edges. Inspect `refine_summary.method1` in `vlm_pack/pack_meta.json` for provenance. `k1=0` can be a valid pinhole choice. Legacy camera blocks are recomputed. Use `--force-refine` to explicitly redo both refinements.
 
@@ -96,6 +98,8 @@ Use the following command for the initial build. To apply a correction add `--re
 
 Use the shared runner for every new Chat reconstruction. Keep the initial build in `W` and put the reviewed result in a new `V`. Include any requested export flags on this command.
 
+For both Chat and API, identify requested players in the initial tracks and add `--review-actor ID` once per source track for continuous side and rear views. Repeat these flags on resume. By default the runner selects up to two short sequences per window plus priority alert peaks. Recheck past gait edits. Keep to the user's correction limit across resumes, even if alerts remain.
+
 ```bash
 V="${W}_reviewed"
 "$P" -m soccer_recon.reconstruction.run_visual_review \
@@ -104,10 +108,11 @@ V="${W}_reviewed"
 
 While `$V/review_requests/pending.json` exists, **the Chat agent** processes each pending window. Do not delegate this work to the user or substitute mock replies. Run the identical command after each batch until all requests are complete. The same [review schema](../../../soccer_recon/reconstruction/review_schema.py) and [pose checks](../../../soccer_recon/reconstruction/review_actions.py) govern both entry points.
 
-1. Read `system.txt`, `prompt.txt` and `brief.json`. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **all** `pose_sequence_*.jpg` pages. Compare source, skeleton, original-camera WebGL and paired head crops frame by frame. Follow the selected players through ordinary running, contacts, saves, overlaps and the end of the action. Inspect transitions across windows and re-establish identity after cuts or gaps.
+1. Read `system.txt`, `prompt.txt` and `brief.json`. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **all** `pose_sequence_*.jpg` and `gait_sequence_*.jpg` pages in order. Compare source, skeleton, original-camera WebGL and paired head crops frame by frame. Follow the selected players through ordinary running, contacts, saves, overlaps and the end of the action. Inspect transitions across windows and re-establish identity after cuts or gaps.
 2. Check head direction against the chin, ears, hairline and shoulders. Track anatomical left and right through the swing, planted foot and follow-through. Verify which arm is behind the torso. Inspect any warnings about head tilt, sudden turns or possible left/right swaps against the source. Avoid inferring head direction from running direction, the ball or a small 2D error.
-3. Write `reply.json` at the listed path. Include one `pose_checks` entry per `brief.pose_targets` item, even when no edits are needed. Record `ok`, `fix` or `uncertain` for each part with source evidence. Follow the [reply rules](visual-review.md#per-window-replies) for edits and `detail_frames`. Use `{}` only after inspecting a window with no targets and no changes.
-4. Inspect the revised render. After a changed last round the runner can request one read-only `round_final` for windows with pose targets. Return only `pose_checks` for those windows. Record any remaining errors and uncertainty. Never edit or request more images in this pass.
+3. Apply the [gait checks](visual-review.md#review-locomotion) from the first window. Watch the source at normal speed and frame by frame. Compare foot plant, push-off, flight, leg recovery and opposite arm swing in the original, side and rear renders. Distinguish overlap in projection from 3D collisions. Use source evidence for `pose_review.gait` and joint corrections. Inspect transitions into and out of turns, kicks and celebrations.
+4. Write `reply.json` at the listed path. Include one `pose_checks` entry per `brief.pose_targets` item, even when no edits are needed. Record `ok`, `fix` or `uncertain` for each part with source evidence. Follow the [reply rules](visual-review.md#per-window-replies) for edits and `detail_frames`. Use `{}` only after inspecting a window with no targets and no changes.
+5. Inspect the revised render. After a changed last round the runner can request one read-only `round_final` for windows with pose targets. Return only `pose_checks` for those windows. Record any remaining errors and uncertainty. Never edit or request more images in this pass.
 
 Inspect additional frames beyond the user's examples. Compare front/back ordering again from a second view. Check the complete page with its controls visible.
 
@@ -127,7 +132,7 @@ When asked for API execution, run the single command below in place of the Chat 
   --visual-review --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-Use `--images-dir` or `--video` for raw sources. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. Use only the authorized model and budget. Each `--visual-review` round uses one request per window, including all image pages. The extra images can raise token costs. If the last round changes the fit, budget one further request per window with pose targets. For 100 frames at default settings, two full rounds use four requests plus up to two for verification. Planning, conditional physics checks, detail requests and retries count separately.
+Use `--images-dir` or `--video` for raw sources. Apply the same [actor selection and gait checks](visual-review.md#review-locomotion) as in Chat. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. Use only the authorized model and budget. Each `--visual-review` round uses one request per window, including all pose and gait pages. Selecting more tracks with `--review-actor` can raise image token costs. If the last round changes the fit, budget one further request per window with pose targets. For 100 frames at default settings, two full rounds use four requests plus up to two for verification. Planning, conditional physics checks, detail requests and retries count separately.
 
 The initial solve goes in `$W/initial`, the reviewed output in `$W/web`. Resume an interrupted visual pass with `--review-base "$W/initial" --work-dir "$W"`, the same settings and no raw input flags. Use a fresh directory if the review protocol or prompts have changed. Check `api_usage.json` and any `reflection_reply.txt`. With `--reuse-preprocess`, the frame range, fps, chunk settings and versioned camera cache must match. `--force-refine` takes precedence.
 
@@ -136,6 +141,8 @@ The initial solve goes in `$W/initial`, the reviewed output in `$W/web`. Resume 
 After a rejected Fit-g arc, the shared solver can constrain a long flight between two observed contacts if there is no intervening touch. It uses a gravity prior, drag, lateral curvature and small timing adjustments at contact. This soft constraint preserves visibility masks and depth warnings. In `reconstruct_summary.json`, check `contact_flight_review` for `used` and `reason`. Where present, `hypothesis_gap_m` measures how much the trajectory changes when height estimates are included. Report large disagreements as depth uncertainty.
 
 New scenes have no perimeter advertising boards. Compare the pitch edges in `comparison.jpg` with the original-camera render. Check for stationary figures, broadcast overlays, duplicate lines and unwanted occlusion near the goals. Keep the source video unchanged.
+
+Compare [`qa/gait_audit.json`](../../../docs/VISUAL_REVIEW.md#check-gait-coverage) with the final sequence pages. Report skipped or interpolated tracks, missing requested views, peaks outside the selected views and remaining visible errors separately. When available, `qa/qa_gait.jpg` shows one sample page. A prediction lock records the result regardless of review status.
 
 Inspect `qa/qa_verify.jpg`, `reconstruct_summary.json` and, for action corrections, `qa/qa_pose_mesh.jpg`. Check the first source image, absolute frame ID and time at playback start, each chunk start and overlaps. Review `depth_review`, `fallback_flights`, contacts and counts for visible, estimated and offscreen balls. A solution gap in metres measures disagreement between solvers. Only locked in-view predictions can be scored against GT. Report matched counts, coverage, mean, median and tail errors. Separate airborne (declare threshold), ground, held-ball and missing cases as requested. Label player box-derived distances as proxies and pose checks as qualitative when no 3D GT exists.
 

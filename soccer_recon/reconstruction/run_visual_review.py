@@ -54,8 +54,12 @@ def add_review_arguments(parser):
     )
     parser.add_argument("--review-window", type=int, default=60, help="Source frames per review window")
     parser.add_argument(
-        "--review-steps", type=int, help="Fitting iterations (default 260 or archived count)"
+        "--review-actor",
+        action="append",
+        metavar="ID",
+        help="Prioritize an original track for continuous side and rear review. Repeat for more actors.",
     )
+    parser.add_argument("--review-steps", type=int, help="Fitting iterations (default 260 or archived count)")
     parser.add_argument(
         "--freeze-review",
         type=Path,
@@ -95,6 +99,9 @@ def _export(base, folder, args, *, sequence_id=None, legacy_boards=False):
         shutil.copyfile(base / "vlm_plan.json", folder / "vlm_plan.json")
     for img in (folder / "qa").glob("*.jpg"):
         shutil.copyfile(img, folder / "web/qa" / img.name)
+    gait = folder / "qa/gait_audit.json"
+    if gait.is_file():
+        shutil.copyfile(gait, folder / "web/qa" / gait.name)
 
 
 def _complete(folder, report):
@@ -119,6 +126,7 @@ def _complete(folder, report):
         "team/review.json",
         "pose_review/review.json",
         "qa/pose_audit.json",
+        "qa/gait_audit.json",
         "flight/review.json",
         "review_run.json",
     ]
@@ -154,11 +162,7 @@ def _updated_base(base, folder):
         "web/smplx_pbr_mesh.bin",
         "web/players_appearance.json",
         "web/fitg_review.json",
-        *(
-            p.relative_to(base)
-            for pat in ("vlm_plan_chunk_*.json", "web/kit_*.png")
-            for p in base.glob(pat)
-        ),
+        *(p.relative_to(base) for pat in ("vlm_plan_chunk_*.json", "web/kit_*.png") for p in base.glob(pat)),
     ):
         if (base / name).exists() and not (dest / name).exists():
             (dest / name).symlink_to((base / name).resolve())
@@ -177,6 +181,8 @@ def _updated_base(base, folder):
 
 def reproduce(args):
     """Re-export frozen transforms by default. Optional re-fitting keeps its own numerical comparison."""
+    if getattr(args, "review_actor", None):
+        raise ValueError("--review-actor selects new views and cannot be used with --review-bundle")
     bundle = args.review_bundle.resolve()
     folder = args.work_dir.resolve()
     manifest = read(bundle / "manifest.json")
@@ -198,12 +204,14 @@ def reproduce(args):
     )
     manifest = restore_review(bundle, base, folder, images_dir=args.images_dir, reuse_solution=frozen)
     audit_file = folder / "qa/pose_audit.json"
-    if not frozen and audit_file.is_file():
+    gait_file = folder / "qa/gait_audit.json"
+    if not frozen:
         # A fresh numerical solution has not been compared to the source yet.
         prior = folder / "qa/prior"
-        prior.mkdir(exist_ok=True)
-        for old in (audit_file, *(folder / "qa").glob("qa_*.jpg")):
-            old.rename(prior / old.name)
+        prior.mkdir(parents=True, exist_ok=True)
+        for old in (audit_file, gait_file, *(folder / "qa").glob("qa_*.jpg")):
+            if old.is_file():
+                old.rename(prior / old.name)
     for d in ("qa", "work"):
         (folder / d).mkdir(exist_ok=True)
     if not frozen:
@@ -275,6 +283,8 @@ def reproduce(args):
         report["steps"] = steps
     if audit_file.is_file():
         report["pose_audit"] = _audit_summary(read(audit_file))
+    if gait_file.is_file():
+        report["gait_audit"] = read(gait_file)["summary"]
     print(f"[review] {sum(checks.values())}/{len(checks)} files match the reference", flush=True)
     return _complete(folder, report)
 
@@ -287,7 +297,8 @@ def _save(path: Path, value):
     tmp.replace(path)
 
 
-def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=()):
+def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=(), actor_ids=()):
+    from .review_gait import gait_report
     from .review_images import make_review_pack
 
     index = dest / "windows.json"
@@ -301,13 +312,30 @@ def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=
             raise ValueError("Detail requests changed after capture. Use a fresh review directory.")
         return [{**row, "images": [dest / p for p in row["images"]]} for row in entries]
     focus, events = pose_focus(base, replay, previous, prior_checks)
+    prior = dest.parent / "gait_audit.json"
+    gait = read(prior) if ids is not None and prior.is_file() else None
+    if gait is None or gait.get("animation_sha256") != digest:
+        gait = gait_report(replay / "web", mesh=True)
+        gait["animation_sha256"] = digest
+        gait["reviewed_intervals"] = (previous or {}).get("pose_review", {}).get("gait", [])
     packs = make_review_pack(
-        base, replay, dest, frames_per_window=window, frame_ids=ids, dense=True, focus=focus
+        base,
+        replay,
+        dest,
+        frames_per_window=window,
+        frame_ids=ids,
+        dense=True,
+        focus=focus,
+        actor_ids=actor_ids or None,
+        gait=gait,
     )
     for pack in packs:
         pack["animation_sha256"] = digest
+        for row in pack["brief"].get("gait_alerts", []):
+            events.setdefault((row["frame_id"], row["id"]), []).append(row["reason"])
         add_targets(pack, events)
         _save(pack["images"][0].parent / "brief.json", pack["brief"])
+    _save(dest / "gait_audit.json", gait)
     _save(index, [{**p, "images": [str(i.relative_to(dest)) for i in p["images"]]} for p in packs])
     return packs
 
@@ -377,7 +405,7 @@ def _pending(folder, missing):
     path = folder / "review_requests/pending.json"
     _save(path, missing)
     print(
-        f"[review] Chat: inspect system.txt, prompt.txt and all sheets including pose_sequence_*.jpg. "
+        f"[review] Chat: inspect system.txt, prompt.txt and all pose_sequence_*.jpg and gait_sequence_*.jpg. "
         f"Write {len(missing)} reply.json file(s), then repeat this command. List: {path}",
         flush=True,
     )
@@ -386,6 +414,26 @@ def _pending(folder, missing):
 
 def _audit_summary(report):
     return {**{k: v for k, v in report.items() if k != "checks"}, "targets": len(report["checks"])}
+
+
+def _gait_qa(folder, last):
+    """Archive only evidence from the final animation, never a pre-fit screenshot."""
+    from .review_gait import gait_report
+
+    animation = folder / "web/smplx_anim.bin"
+    digest = _sha(animation) if animation.is_file() else None
+    gait = read(last / "gait_audit.json")
+    page = None
+    if digest and gait["animation_sha256"] == digest:
+        page = next(iter(sorted(last.glob("window_*/gait_sequence_*.jpg"))), None)
+    else:
+        gait = gait_report(folder / "web", mesh=True)
+        gait["animation_sha256"] = digest
+    for dest in (folder / "qa", folder / "web/qa"):
+        _save(dest / "gait_audit.json", gait)
+        if page:
+            shutil.copyfile(page, dest / "qa_gait.jpg")
+    return gait["summary"]
 
 
 def _qa(base, folder, state):
@@ -399,6 +447,7 @@ def _qa(base, folder, state):
     important.update(row["frame_id"] for row in checks if "fix" in row.values())
     edited = {a["frame_id"] for k in ("annotations", "silhouette_bounds") for a in pose.get(k, [])}
     edited.update(k[0] for track in pose.get("head_orientations", []) for k in track["keyframes"])
+    edited.update(row[key] for row in pose.get("gait", []) for key in ("start", "end"))
     frames = read(base / "web/data.json")["frames"]
     selected = []
     for candidates in (important, edited, {f["frameId"] for f in frames}):
@@ -407,9 +456,7 @@ def _qa(base, folder, state):
         selected.extend(ids[round(i * (len(ids) - 1) / max(1, count - 1))] for i in range(count))
     selected.sort()
     focus, _ = pose_focus(base, folder, state, checks)
-    (pack,) = make_review_pack(
-        base, folder, folder / "qa/final", frame_ids=selected, dense=True, focus=focus
-    )
+    (pack,) = make_review_pack(base, folder, folder / "qa/final", frame_ids=selected, dense=True, focus=focus)
     names = ["qa_verify.jpg", "qa_pose_mesh.jpg", "qa_ball.jpg", "qa_actors.jpg"]
     names.extend("qa_" + path.name for path in pack["images"][4:])
     for original, name in zip(pack["images"], names, strict=True):
@@ -430,6 +477,10 @@ def run_review(args, *, request: Callable | None = None, mock=False):
         raise ValueError("Window size, round count and solver steps must be positive")
     source = read(base / "web/data.json")
     frames = source["frames"]
+    actors = sorted(set(getattr(args, "review_actor", None) or ()))
+    known = {p.get("sourceId", p["id"]) for f in frames for p in f["players"]}
+    if missing := sorted(set(actors) - known):
+        raise ValueError(f"Unknown original track ID for --review-actor: {missing}")
     clip = {
         "first_frame": frames[0]["frameId"],
         "last_frame": frames[-1]["frameId"],
@@ -438,7 +489,8 @@ def run_review(args, *, request: Callable | None = None, mock=False):
     _check_clip(clip, args)
     root = folder / "review_requests"
     config = {
-        "pose_review_version": 2,
+        "pose_review_version": 3,
+        "review_actors": actors,
         **clip,
         "initial_data": _sha(base / "web/data.json"),
         "initial_mesh": _sha(base / "web/smplx_anim.bin"),
@@ -477,7 +529,13 @@ def run_review(args, *, request: Callable | None = None, mock=False):
         current = folder if previous else base
         print(f"[review] {tag}: comparing source images and original-camera WebGL render", flush=True)
         packs = _packs(
-            base, current, path, args.review_window, previous=previous, prior_checks=assessment["checks"]
+            base,
+            current,
+            path,
+            args.review_window,
+            previous=previous,
+            prior_checks=assessment["checks"],
+            actor_ids=actors,
         )
         patches, missing = _collect(packs, source, previous, request, tag, mock=mock)
         if missing:
@@ -493,6 +551,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
                 wanted,
                 previous=previous,
                 prior_checks=assessment["checks"],
+                actor_ids=actors,
             )
             details, missing = _collect(
                 more, source, previous, request, tag + "/detail", detail=True, mock=mock
@@ -540,6 +599,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
             args.review_window,
             previous=previous,
             prior_checks=assessment["checks"],
+            actor_ids=actors,
         )
         targets = [p for p in packs if p["brief"].get("pose_targets")]
         checks, missing = _collect(targets, source, previous, request, tag, final=True)
@@ -566,6 +626,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
     if assessment["checks"] and assessment["animation_sha256"] != _sha(folder / "web/smplx_anim.bin"):
         raise ValueError("Exported motion differs from the reviewed animation")
     selected = _qa(base, folder, previous)
+    gait_summary = _gait_qa(folder, root / tag)
     mode = "mock" if mock else ("api" if request is not None else "chat")
     target = args.freeze_review or folder / "review_bundle"
     freeze_review(base, folder, target, portable=True)
@@ -576,6 +637,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
             **clip,
             "rounds": history,
             "pose_audit": _audit_summary(assessment),
+            "gait_audit": gait_summary,
             "qa_frames": selected,
             "review_bundle": str(target),
             "bundle_sha256": _sha(target / "manifest.json"),

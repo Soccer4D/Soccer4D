@@ -16,13 +16,18 @@ OFFSETS = {
 PARTS = ("head", "torso", "arms", "legs", "occlusion")
 CHECK_PROMPT = """
 本窗有连续动作对照图。逐帧检查每张 pose_sequence 图片中的原图、左右骨架、实际渲染和头肩特写。
+若有 brief.gait_views，逐行读取全部 gait_sequence_*.jpg，对照同帧原画、预测骨架、原机位渲染、侧跟和后跟。按 brief.gait_alerts 定位可疑区间，对照前后帧复核，不可将提示直接判为错误。
+贴防、卡位、抢断或变向时，单独核对张腿宽度、屈膝、躯干侧倾和手臂与对手的相对位置。即使球员质心仍在前移，也不能仅凭速度把这些动作判为直跑。
+先用连续原画区分普通跑动、减速换步和特殊动作。逐次核对哪侧落地、承重、蹬离、向前摆动，观察后脚是否横甩、支撑脚是否滑动或异常踮起，双膝、小腿或鞋是否穿过对侧腿。若提供跟随、侧面等补充视角，结合原机位检查腿间距、脚背方向和对侧摆臂。补充视角是模型输出，不能当成原片的可见脚位。说明重叠、遮挡及身份不清的起止帧，不可据球心、跑向或模型颜色猜解剖侧或触球。
 对 brief.pose_targets 的每一项，检查该人在所列时段的所有对照和动作转折，复制该项的 frame_id 和 id 作为回复键。
 在顶层增加必填的 "pose_checks" 数组，每项格式为
 {"frame_id":f,"id":id,"head":"ok","torso":"ok","arms":"ok","legs":"ok","occlusion":"ok","note":"给出能区分朝向、左右和支撑侧的原片证据及相关帧号"}。
 以上只是字段示意。逐项判断头部俯仰转向、躯干正背、左右手臂、支撑脚和摆动腿、遮挡先后。值只能是 ok（原片支持）、fix（存在错误）、uncertain（证据不足）。没有证据不得填 ok，不可只返回 {}。即便误差很小也要独立看脸和手脚。重点提示只用于排查，不是原片真值。
 """
 EDIT_PROMPT = """
+贴防和抢断要依据可见的髋膝踝和身体轮廓修订，必要时用 free 解除直跑约束。
 每个 fix 必须同时提交对应人物、时段和部位的有效修订。躯干需肩、髋或脊柱等依据，手臂需肩肘腕等，腿需髋膝踝脚等。遮挡需轮廓或球与人的遮挡顺序。头的朝向错需用 head_orientations，单个 head 像素不能纠正朝向。必要时先请求 detail_frames 看清相邻帧。没有可靠依据时按项报告 uncertain，写明模糊或遮挡发生在哪些帧。
+也可依据原片修订 pose_review.gait。stride、plant、swing 只对应腿部，free_arms 只对应手臂，free 对应腿部和手臂。仅重述已有步态或修改说明不能算修正。请分开记录触球前的支撑、出脚、随挥及恢复普通跑动的区间。
 """
 VERIFY_PROMPT = """
 本次是最后一次拟合后的独立验收。只输出含 pose_checks 的对象。标明实际渲染中仍存在的 fix 或 uncertain，说明原片依据。此轮不再修改拟合或请求补图。
@@ -53,7 +58,7 @@ def pose_focus(base, replay, previous, prior_checks=()):
 
     data = read(replay / "web/data.json")
     frames = {f["frameId"]: f for f in data["frames"]}
-    available = {t: {p.get("sourceId", p["id"]) for p in f["players"]} for t, f in frames.items()}
+    available = {t: {p.get("sourceId", p["id"]): p["id"] for p in f["players"]} for t, f in frames.items()}
     state = previous or {}
     ev = state.get("evidence", {})
     pose = state.get("pose_review", {})
@@ -62,6 +67,7 @@ def pose_focus(base, replay, previous, prior_checks=()):
         for t, f in frames.items()
         if f.get("cutBefore") or (t - 1 in frames and f.get("shotId") != frames[t - 1].get("shotId"))
     } | set(ev.get("cuts", []))
+    changes = {(r["frame_id"], r["to"]) for r in state.get("team", {}).get("links", [])}
     events = defaultdict(list)
     focus = defaultdict(set)
     radius = max(1, round(data["meta"]["fps"] * 0.10))
@@ -77,7 +83,12 @@ def pose_focus(base, replay, previous, prior_checks=()):
         for direction in (-1, 1):
             for step in range(1, margin + 1):
                 u = t + step * direction
-                if name not in available.get(u, ()) or max(u, u - direction) in cuts:
+                boundary = max(u, u - direction)
+                if (
+                    available.get(u, {}).get(name) != available[t][name]
+                    or boundary in cuts
+                    or (boundary, name) in changes
+                ):
                     break
                 focus[u].add(name)
 
@@ -110,21 +121,31 @@ def pose_focus(base, replay, previous, prior_checks=()):
         keys = track["keyframes"]
         for t in range(keys[0][0], keys[-1][0] + 1):
             pin(t, track["id"], "复查头颈", 1)
+    for row in pose.get("gait", []):
+        for t in range(row["start"], row["end"] + 1):
+            pin(t, row["id"], "复查步态", 1)
     return {t: sorted(names) for t, names in focus.items()}, events
 
 
 def add_targets(pack, events):
-    """One explicit verdict per selected player per shot in this window."""
+    """Require a separate verdict when a source ID is reassigned or disappears."""
     brief = pack["brief"]
-    groups = defaultdict(list)
-    cuts = sorted(brief.get("cuts", ()))
-    for item in brief.get("pose_sequence", []):
+    cuts = set(brief.get("cuts", ()))
+    groups = []
+    last = {}
+    for item in sorted(brief.get("pose_sequence", []), key=lambda row: (row["frame_id"], row["id"])):
         t, name = item["frame_id"], item["id"]
-        groups[sum(cut <= t for cut in cuts), name].append(t)
+        actor = item.get("actor_id", name)
+        prior_actor, times = last.get(name, (None, []))
+        if actor != prior_actor or not times or t != times[-1] + 1 or t in cuts:
+            times = []
+            groups.append((name, times))
+        times.append(t)
+        last[name] = actor, times
     if not groups:
         return
     targets = []
-    for (_, name), times in sorted(groups.items()):
+    for name, times in groups:
         points = {}
         for t in sorted(times):
             for reason in events.get((t, name), ()):
@@ -142,6 +163,31 @@ def add_targets(pack, events):
     brief["silhouette_offsets"] = OFFSETS
 
 
+def _gait_edits(patch, target, previous):
+    """Compare the effective per-frame controls, ignoring note and interval-boundary edits."""
+    from .review_schema import _gait_key
+
+    def controls(keys):
+        arms, legs = set(), set()
+        for start, end, actor, mode, *side in keys:
+            if actor != target["id"]:
+                continue
+            for f in range(max(start, target["start"]), min(end, target["end"]) + 1):
+                if mode in ("free", "free_arms"):
+                    arms.add(f)
+                if mode != "free_arms":
+                    legs.add((f, mode, *side))
+        return {"arms": arms, "legs": legs}
+
+    before = {_gait_key(x) for x in previous.get("pose_review", {}).get("gait", [])}
+    after = before.difference(map(tuple, patch.get("remove", {}).get("gait", [])))
+    after.update(_gait_key(x) for x in patch.get("pose_review", {}).get("gait", []))
+    if before == after:
+        return set()
+    old, new = controls(before), controls(after)
+    return {part for part in old if old[part] != new[part]}
+
+
 def _edited_parts(patch, target, previous):
     """Require matching evidence, including a real prior constraint for withdrawals."""
     from .review_schema import _KEYS
@@ -150,9 +196,14 @@ def _edited_parts(patch, target, previous):
     lo, hi = target["start"], target["end"]
     old = previous or {}
     remove = patch.get("remove", {})
-    touched = set()
+    touched = _gait_edits(patch, target, old)
     joints = set()
-    for key in ("head_orientations", "occlusion_order", "annotations", "silhouette_bounds"):
+    for key in (
+        "head_orientations",
+        "occlusion_order",
+        "annotations",
+        "silhouette_bounds",
+    ):
         field = "evidence" if key == "occlusion_order" else "pose_review"
         prior = {_KEYS[key](r): r for r in old.get(field, {}).get(key, [])}
         changes = {_KEYS[key](r): r for r in patch.get(field, {}).get(key, [])}
@@ -256,6 +307,7 @@ def audit(packs, patches, source, mock):
         brief = pack["brief"]
         seen.update((r["frame_id"], r["id"]) for r in brief.get("pose_sequence", []))
         missing.extend(brief.get("unshown_targets", []))
+        missing.extend(k for k in brief.get("unshown_gait", []) if k not in missing)
         targets = {(r["frame_id"], r["id"]): r for r in brief.get("pose_targets", [])}
         for row in patch.get("pose_checks", []):
             checks.append({**targets[row["frame_id"], row["id"]], **row})
