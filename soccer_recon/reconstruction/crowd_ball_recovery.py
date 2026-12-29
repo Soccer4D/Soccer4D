@@ -608,6 +608,7 @@ def _recover_single_gap(
     # Strict acceptance gates (zero false positives on empty stands or offscreen flights).
     flank_err3 = np.linalg.norm(uv3[flank_rel] - flank_uv, axis=1)
     flank_p50 = float(np.median(flank_err3))
+    flank_p80 = float(np.percentile(flank_err3, 80))
     flank_p95 = float(np.percentile(flank_err3, 95))
     raw_inliers: List[Tuple[int, np.ndarray, float, float]] = []
     for fid in fine_fids:
@@ -634,6 +635,7 @@ def _recover_single_gap(
             "n_inframe_gap": in_frame_final,
             "n_recovered": len(inliers),
             "flank_p50_px": round(flank_p50, 2),
+            "flank_p80_px": round(flank_p80, 2),
             "flank_p95_px": round(flank_p95, 2),
             "reproj_p50_px": round(inlier_p50, 2),
             "reproj_p95_px": round(inlier_p95, 2),
@@ -645,8 +647,8 @@ def _recover_single_gap(
 
     if len(inliers) < min_inliers:
         return reject(f"low_inlier_coverage({len(inliers)}/{in_frame_final})")
-    if flank_p50 > 4.5 or flank_p95 > 12.0:
-        return reject(f"flank_degraded(p50={flank_p50:.2f}px,p95={flank_p95:.2f}px)")
+    if flank_p50 > 4.5 or flank_p80 > 9.0 or flank_p95 > 18.0:
+        return reject(f"flank_degraded(p50={flank_p50:.2f}px,p80={flank_p80:.2f}px,p95={flank_p95:.2f}px)")
     if inlier_p50 > 3.5 or inlier_p95 > 7.5:
         return reject(f"high_reproj(p50={inlier_p50:.2f}px,p95={inlier_p95:.2f}px)")
     if med_mass < 1.2:
