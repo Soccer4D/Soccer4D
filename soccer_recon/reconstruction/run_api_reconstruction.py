@@ -916,7 +916,7 @@ def main() -> None:
     ap.add_argument("--zoom-detail", choices=["low", "high", "auto"], default=None, help="Override OpenAI vision detail for zoomed event crops.")
     ap.add_argument("--reasoning-effort", type=str, default=None, help="Override reasoning effort from config (e.g. none, minimal, low, medium, high, xhigh, max; empty string to omit).")
     ap.add_argument("--review-reasoning-effort", type=str, default=None, help="Optional reasoning effort override for --visual-review calls only (e.g. medium or low to cut latency).")
-    ap.add_argument("--api-concurrency", type=int, default=4, help="Concurrent API requests for Stage 1 chunks and visual review windows (default 4; set 1 for sequential).")
+    ap.add_argument("--api-concurrency", type=int, default=12, help="Concurrent API requests for Stage 1 chunks and visual review windows (default 12; set 1 for sequential).")
     ap.add_argument("--stream", dest="stream", action="store_true", default=None, help="Force SSE streaming for OpenAI-compatible calls.")
     ap.add_argument("--no-stream", dest="stream", action="store_false", help="Disable SSE streaming for OpenAI-compatible calls.")
     ap.add_argument("--timeout-s", type=int, default=None, help="Override HTTP read timeout (seconds) from config.")

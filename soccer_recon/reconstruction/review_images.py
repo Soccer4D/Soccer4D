@@ -50,12 +50,29 @@ def _playwright():
     return node, env
 
 
+def _fast_tempdir(fallback: Path) -> Path:
+    """Prefer RAM-backed /dev/shm for transient WebGL captures to avoid network-FS RPC overhead."""
+    override = os.environ.get("SOCCER_TMPDIR", "").strip()
+    if override:
+        p = Path(override)
+        if p.is_dir() and os.access(p, os.W_OK):
+            return p
+    shm = Path("/dev/shm")
+    if shm.is_dir() and os.access(shm, os.W_OK):
+        try:
+            if shutil.disk_usage(shm).free >= 2 * 1024**3:
+                return shm
+        except OSError:
+            pass
+    return fallback
+
+
 def _webgl_workers(count: int, min_per_worker: int = 16) -> int:
     raw = os.environ.get("SOCCER_WEBGL_WORKERS", "").strip()
     if raw.isdigit() and int(raw) >= 1:
         cap = int(raw)
     else:
-        cap = min(4, max(1, (os.cpu_count() or 1) // 2))
+        cap = min(12, max(1, (os.cpu_count() or 1) // 4))
     if count < 2 * min_per_worker:
         return 1
     return max(1, min(cap, count // min_per_worker))
@@ -891,13 +908,31 @@ def make_review_pack(
             directions = head_directions(web, {fid: frames[fid] for fid in sequence})
     turf_edges = _turf_edges(web)
     output.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=output) as temp:
+    with tempfile.TemporaryDirectory(dir=_fast_tempdir(output), prefix="soccer_review_") as temp:
         cache = Path(temp)
         captures = {fid for group in samples for fid in group}
         captures.update(sequence or {})
-        capture_frames(replay, cache, sorted(captures))
-        packs = [
-            _pack_window(
+        views = None
+        if gait is not None:
+            from .review_multiview import render_multiview
+
+            shown = {(fid, _source_id(p)) for fid, plist in (sequence or {}).items() for p in plist}
+            jobs = [row for row in jobs if (row["frame_id"], row["id"]) in shown]
+            if jobs and len(captures) >= 16:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    fut_cap = pool.submit(capture_frames, replay, cache, sorted(captures))
+                    fut_mv = pool.submit(render_multiview, replay, cache / "views", jobs)
+                    fut_cap.result()
+                    views = {(r["frame_id"], r["id"]): r for r in fut_mv.result()}
+            else:
+                capture_frames(replay, cache, sorted(captures))
+                views = {(r["frame_id"], r["id"]): r for r in render_multiview(replay, cache / "views", jobs)}
+        else:
+            capture_frames(replay, cache, sorted(captures))
+
+        def _build_win(args):
+            i, ids, group = args
+            return _pack_window(
                 base,
                 output,
                 cache,
@@ -916,18 +951,20 @@ def make_review_pack(
                 directions,
                 focus,
             )
-            for i, (ids, group) in enumerate(zip(windows, samples), 1)
-        ]
-        if gait is not None:
-            from .review_multiview import render_multiview
 
-            shown = {(r["frame_id"], r["id"]) for pack in packs for r in pack["brief"]["pose_sequence"]}
-            jobs = [row for row in jobs if (row["frame_id"], row["id"]) in shown]
-            views = {(r["frame_id"], r["id"]): r for r in render_multiview(replay, cache / "views", jobs)}
+        win_args = [(i, ids, group) for i, (ids, group) in enumerate(zip(windows, samples), 1)]
+        if len(win_args) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(win_args))) as pool:
+                packs = list(pool.map(_build_win, win_args))
+        else:
+            packs = [_build_win(a) for a in win_args]
+
+        if gait is not None:
             if set(views) != {(r["frame_id"], r["id"]) for r in jobs}:
                 raise ValueError("Missing a requested multiview comparison")
             missing = [list(k) for k in sorted(requested - views.keys())]
-            for pack in packs:
+
+            def _build_gait(pack):
                 _gait_pages(pack, views, cache, base, frames, motion, gait)
                 gaps = [k for k in missing if k[0] in pack["frame_ids"]]
                 if gaps:
@@ -936,6 +973,13 @@ def make_review_pack(
                 path.write_text(
                     json.dumps(pack["brief"], ensure_ascii=False, allow_nan=False), encoding="utf-8"
                 )
+
+            if len(packs) > 1:
+                with ThreadPoolExecutor(max_workers=min(8, len(packs))) as pool:
+                    list(pool.map(_build_gait, packs))
+            else:
+                for pack in packs:
+                    _build_gait(pack)
             alerts = gait.get("alerts", ())
             gait["coverage"] = {
                 "requested_actors": sorted(actors),

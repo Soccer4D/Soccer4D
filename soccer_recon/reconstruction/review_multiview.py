@@ -206,18 +206,30 @@ def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]
                 ]
 
         staged = {}
+        to_check = []
         for shard_rows in shard_outputs:
             for i, (shard_dir, job) in enumerate(shard_rows):
                 fid, sid = job["frame_id"], job["id"]
                 files[fid, sid] = {}
                 for view in _VIEWS:
                     src = shard_dir / f"{i}_{view}.jpg"
-                    image = cv2.imread(str(src))
-                    if image is None or image.shape[:2] != (SIZE, SIZE):
-                        raise RuntimeError(f"Invalid {view} WebGL image for {sid} at frame {fid}")
                     dest = output / f"{fid}_{quote(sid, safe='')}_{view}.jpg"
+                    to_check.append((src, view, sid, fid))
                     staged[src] = dest
                     files[fid, sid][view] = dest
+
+        def _verify(item):
+            src, view, sid, fid = item
+            image = cv2.imread(str(src))
+            if image is None or image.shape[:2] != (SIZE, SIZE):
+                raise RuntimeError(f"Invalid {view} WebGL image for {sid} at frame {fid}")
+
+        if len(to_check) >= 64:
+            with ThreadPoolExecutor(max_workers=min(12, len(to_check))) as pool:
+                list(pool.map(_verify, to_check))
+        else:
+            for item in to_check:
+                _verify(item)
         for src, dest in staged.items():
             src.replace(dest)
     return [dict(frame_id=fid, id=sid, **files[fid, sid]) for fid, sid in keys]

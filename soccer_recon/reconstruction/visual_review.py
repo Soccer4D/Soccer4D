@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import shutil
 import struct
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -95,8 +97,14 @@ def prepare(base, work):
     ix = np.empty(total, int)
     valid = np.zeros(total, bool)
     idx = 0
-    rng = np.random.default_rng(90)
-    for i, f in enumerate(frames):
+    frame_starts = []
+    for f in frames:
+        frame_starts.append(idx)
+        idx += len(f["players"])
+    assert idx == total
+
+    def _prepare_frame(args):
+        i, f, start_k = args
         path = base / "raw_jsons" / Path(f["image"]).name
         orig = read(path.with_suffix(".json"))
         det = {
@@ -113,9 +121,9 @@ def prepare(base, work):
             K = [[max(width, height), 0, width / 2], [0, max(width, height), height / 2], [0, 0, 1]]
         K = np.asarray(K)
         camera = np.asarray(f["camera"]["R"])
-        for person in f["players"]:
-            k = idx
-            idx += 1
+        samples = []
+        for offset_p, person in enumerate(f["players"]):
+            k = start_k + offset_p
             ix[k] = i
             assert person["id"] == names[k]
             box = person.get("box")
@@ -151,12 +159,22 @@ def prepare(base, work):
             coords = (coords - (grid - 1) / 2) / scale
             coords = coords[(abs(coords[:, 0]) < (r - x) / 2) & (abs(coords[:, 1]) < (b - y) / 2)]
             if len(coords):
-                pixels[k] = coords[rng.integers(len(coords), size=len(pixels[k]))] + [cx, cy]
                 distance = cv2.distanceTransform(1 - mask, cv2.DIST_L2, 5)
                 dt[k] = np.minimum(cv2.GaussianBlur(distance, (5, 5), 0.95) * 8, 255).astype(np.uint8)
-        if i % 150 == 0:
-            print("Read source", i + 1, "/", n, flush=True)
-    assert idx == total
+                samples.append((k, coords, cx, cy))
+        return samples
+
+    frame_tasks = [(i, f, s) for i, (f, s) in enumerate(zip(frames, frame_starts))]
+    rng = np.random.default_rng(90)
+    if len(frame_tasks) >= 16:
+        workers = min(12, max(2, (os.cpu_count() or 2) // 4))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            all_samples = list(pool.map(_prepare_frame, frame_tasks))
+    else:
+        all_samples = [_prepare_frame(t) for t in frame_tasks]
+    for frame_samples in all_samples:
+        for k, coords, cx, cy in frame_samples:
+            pixels[k] = coords[rng.integers(len(coords), size=len(pixels[k]))] + [cx, cy]
     np.savez(
         work / "measurements.npz",
         native=relative,

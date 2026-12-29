@@ -8,6 +8,10 @@ from __future__ import annotations
 
 import json
 import math
+import multiprocessing as mp
+import os
+import threading
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -416,8 +420,19 @@ def _intersections(vertices, legs):
     return int(np.count_nonzero(_pierces(x, y) | _pierces(y, x)))
 
 
+_MESH_CTX = None
+
+
+def _mesh_worker(batch):
+    matrices, basis, legs = _MESH_CTX
+    transform = matrices[[i for _, i in batch]].transpose(0, 2, 1, 3).reshape(-1, 88)
+    vertices = (transform @ basis).reshape(-1, 3, basis.shape[1]).transpose(0, 2, 1)
+    return [(key, _intersections(mesh, legs)) for (key, _), mesh in zip(batch, vertices)]
+
+
 def _mesh_checks(web, frame_count, tracks):
     """Animation rows use playback slots and display IDs, even after source track linking."""
+    global _MESH_CTX
     raw = (web / "smplx_anim.bin").read_bytes()
     n, total = map(int, np.frombuffer(raw, "<u4", 2))
     pos = 8 + 4 * (n + 1)
@@ -439,6 +454,22 @@ def _mesh_checks(web, frame_count, tracks):
             key = slot, names.get(int(indices[i]))
             if key in requested and np.isfinite(matrices[i]).all():
                 selected.append((key, i))
+    if len(selected) >= 512:
+        workers = min(16, max(2, (os.cpu_count() or 2) // 2))
+        chunks = [selected[i : i + 256] for i in range(0, len(selected), 256)]
+        _MESH_CTX = (matrices, basis, legs)
+        try:
+            if os.name == "posix" and threading.active_count() == 1:
+                with ProcessPoolExecutor(
+                    max_workers=min(workers, len(chunks)), mp_context=mp.get_context("fork")
+                ) as pool:
+                    parts = list(pool.map(_mesh_worker, chunks))
+            else:
+                with ThreadPoolExecutor(max_workers=min(workers, len(chunks))) as pool:
+                    parts = list(pool.map(_mesh_worker, chunks))
+            return {k: v for part in parts for k, v in part}
+        finally:
+            _MESH_CTX = None
     hits = {}
     for start in range(0, len(selected), 64):
         batch = selected[start : start + 64]
