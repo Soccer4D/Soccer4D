@@ -666,6 +666,33 @@ def test_flight_fit_on_source_images_then_cache_and_undo(tmp_path, replay):
     assert not (output / "flight/review.json").exists()
 
 
+def test_rejected_from_visual_review_expands_inclusive_frame_ranges(replay):
+    patch = validate_review(
+        {
+            "flights": [
+                {
+                    "contacts": [101, 110],
+                    "rejected_from_visual_review": {"102-104": "motion blur", "106": "occluded"},
+                }
+            ]
+        },
+        window(101, 102, 103, 104, 105, 106),
+        replay,
+    )
+    assert patch["flights"][0]["rejected_from_visual_review"] == {
+        "102": "motion blur",
+        "103": "motion blur",
+        "104": "motion blur",
+        "106": "occluded",
+    }
+    with pytest.raises(ValueError):
+        validate_review(
+            {"flights": [{"contacts": [101, 110], "rejected_from_visual_review": {"105-103": "inverted"}}]},
+            window(101, 102, 103, 104, 105, 106),
+            replay,
+        )
+
+
 def test_review_user_prompt_filters_previous_staff_to_local_actors(replay):
     first = validate_review({"evidence": {"staff": ["p1"]}}, window(101, 102, 103), replay)
     second = validate_review({"evidence": {"staff": ["p3"]}}, window(106, 107, 108), replay)

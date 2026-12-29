@@ -838,6 +838,11 @@ def _visual_pass(args, profile, usage):
         review_effort = _normalize_reasoning_effort(review_effort)
     else:
         review_effort = profile["reasoning_effort"]
+    final_effort = getattr(args, "final_reasoning_effort", None)
+    if final_effort is not None:
+        final_effort = _normalize_reasoning_effort(final_effort)
+    else:
+        final_effort = review_effort
 
     def save():
         _save(path, usage)
@@ -860,7 +865,7 @@ def _visual_pass(args, profile, usage):
                     "max_tokens",
                 )
             }
-            params["reasoning_effort"] = review_effort
+            params["reasoning_effort"] = final_effort if str(tag).startswith("round_final") else review_effort
             image_paths = [
                 (p, profile["overview_detail"] if p.name in _OVERVIEW_REVIEW_IMAGES else profile["zoom_detail"])
                 for p in images
@@ -915,7 +920,8 @@ def main() -> None:
     ap.add_argument("--overview-detail", choices=["low", "high", "auto"], default=None, help="Override OpenAI vision detail for overview/curve sheets.")
     ap.add_argument("--zoom-detail", choices=["low", "high", "auto"], default=None, help="Override OpenAI vision detail for zoomed event crops.")
     ap.add_argument("--reasoning-effort", type=str, default=None, help="Override reasoning effort from config (e.g. none, minimal, low, medium, high, xhigh, max; empty string to omit).")
-    ap.add_argument("--review-reasoning-effort", type=str, default=None, help="Optional reasoning effort override for --visual-review calls only (e.g. medium or low to cut latency).")
+    ap.add_argument("--review-reasoning-effort", type=str, default=None, help="Optional reasoning effort override for --visual-review calls only (e.g. medium, low, or none to cut latency).")
+    ap.add_argument("--final-reasoning-effort", type=str, default=None, help="Optional reasoning effort override for read-only round_final QA audit calls (e.g. none).")
     ap.add_argument("--api-concurrency", type=int, default=12, help="Concurrent API requests for Stage 1 chunks and visual review windows (default 12; set 1 for sequential).")
     ap.add_argument("--stream", dest="stream", action="store_true", default=None, help="Force SSE streaming for OpenAI-compatible calls.")
     ap.add_argument("--no-stream", dest="stream", action="store_false", help="Disable SSE streaming for OpenAI-compatible calls.")

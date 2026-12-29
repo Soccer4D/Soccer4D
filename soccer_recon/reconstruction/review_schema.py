@@ -505,13 +505,27 @@ class _Window:
             # A detail pack may contain only selected frames of the interval.
             accepted.update(f for f in self.local if start <= f <= end)
         rejected = spec.get("rejected_from_visual_review", {})
-        if not isinstance(rejected, dict) or any(not re.fullmatch(r"[0-9]+", str(k)) for k in rejected):
+        if not isinstance(rejected, dict):
             raise ValueError("Expected rejected_from_visual_review as an object keyed by frame ID")
+        rejected_map = {}
+        for k, v in rejected.items():
+            ks = str(k).strip()
+            note = _text(v)
+            if re.fullmatch(r"[0-9]+", ks):
+                rejected_map[str(within(int(ks)))] = note
+            elif (m := re.fullmatch(r"([0-9]+)\s*[-–—]\s*([0-9]+)", ks)):
+                start, end = int(m.group(1)), int(m.group(2))
+                if start > end:
+                    raise ValueError(f"Invalid frame range {k!r} in rejected_from_visual_review")
+                for f in range(start, end + 1):
+                    rejected_map[str(within(f))] = note
+            else:
+                raise ValueError("Expected rejected_from_visual_review as an object keyed by frame ID")
         return {
             "contacts": anchors,
             "image_landmarks": landmarks,
             "accepted_from_visual_review": _ranges(accepted),
-            "rejected_from_visual_review": {str(within(int(f))): _text(v) for f, v in rejected.items()},
+            "rejected_from_visual_review": rejected_map,
             "notes": [_text(x) for x in _list(spec.get("notes", []))],
         }
 

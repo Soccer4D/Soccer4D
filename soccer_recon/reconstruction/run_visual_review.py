@@ -460,8 +460,7 @@ def _collect(
                 attempt_text = _retry_prompt(text, raw, exc)
                 (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
                 continue
-            if final:
-                _save(reply, {"pose_checks": patch["pose_checks"]})
+            _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
             return idx, patch, raw
         raise AssertionError("unreachable")
 
@@ -482,6 +481,8 @@ def _collect(
             try:
                 merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
             except (TypeError, KeyError, ValueError) as exc:
+                if reply.exists():
+                    reply.unlink()
                 request_id = f"{tag}/{path.name}"
                 retry_text = _retry_prompt(text, raw, exc)
                 (path / "retry_prompt.txt").write_text(retry_text, encoding="utf-8")
@@ -494,7 +495,7 @@ def _collect(
                     merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
                 except (TypeError, KeyError, ValueError) as exc2:
                     raise ValueError(f"Invalid visual review {request_id}: {exc2}") from exc2
-            _save(reply, patch)
+                _save(reply, patch)
         patches.append(patch)
     return patches, missing
 
