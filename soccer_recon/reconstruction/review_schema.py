@@ -107,7 +107,12 @@ def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
             prior[k] = [x for x in ev.get(k, []) if x[0] in ids]
         for k in ("uncertain", "occlusion_order", "height_guides"):
             prior[k] = [x for x in ev.get(k, []) if intersects(*x[:2])]
-        prior["staff"] = ev.get("staff", [])
+        brief_actors = pack.get("brief", {}).get("actors")
+        if brief_actors is not None:
+            local_actors = {row[0] for row in brief_actors if row}
+            prior["staff"] = [x for x in ev.get("staff", []) if x in local_actors]
+        else:
+            prior["staff"] = list(ev.get("staff", []))
         team = previous["team"]
         flights = []
         for f in previous.get("flights", []):
@@ -581,7 +586,25 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
         raise ValueError("Conflicting ball visibility in one reply")
     if set(ev.get("inferred_bounces", [])) & set(ev.get("rejected_bounces", [])):
         raise ValueError("Conflicting bounce judgments")
+    _check_flights(
+        data["flights"],
+        ctx.cuts | set(ev.get("cuts", [])),
+        [*ev.get("inferred_bounces", []), *(p[0] for p in ev.get("contacts", [])), *ev.get("breaks", [])],
+    )
     return data
+
+
+def _check_flights(flights, cuts, events):
+    end = None
+    for spec in sorted(flights, key=_span):
+        a, b = _span(spec)
+        if end is not None and a < end:
+            raise ValueError("Overlapping flight endpoints require review")
+        if any(a < c <= b for c in cuts):
+            raise ValueError("Flight cannot span a camera cut")
+        if any(a < f < b for f in events):
+            raise ValueError("Split flight at intermediate contact, deflection or bounce")
+        end = b
 
 
 def _ranges(ids):
@@ -753,16 +776,11 @@ def merge_reviews(reviews: list[dict], replay: dict, *, previous: dict | None = 
         "kits": values["kits"],
     }
     flights = rows("flights")
-    end = None
-    for spec in flights:
-        a, b = _span(spec)
-        if end is not None and a < end:
-            raise ValueError("Overlapping flight endpoints require review")
-        if any(a < c <= b for c in ev["cuts"]):
-            raise ValueError("Flight cannot span a camera cut")
-        if any(a < f < b for f in ev["inferred_bounces"] + [p[0] for p in ev["contacts"]] + ev["breaks"]):
-            raise ValueError("Split flight at intermediate contact, deflection or bounce")
-        end = b
+    _check_flights(
+        flights,
+        ev["cuts"],
+        ev["inferred_bounces"] + [p[0] for p in ev["contacts"]] + ev["breaks"],
+    )
     result = {
         "evidence": ev,
         "team": team,

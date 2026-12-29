@@ -556,6 +556,7 @@ def test_api_retries_invalid_json_and_reuses_validated_reply_after_outage(clip):
     assert initial["user_text"] == (folder / "prompt.txt").read_text(encoding="utf-8")
     assert retry["user_text"] == (folder / "retry_prompt.txt").read_text(encoding="utf-8")
     assert retry["user_text"].startswith(initial["user_text"] + "\n")
+    assert "上次输出：\n{" in retry["user_text"]
     assert len(initial["image_paths"]) == 4
     assert initial["image_paths"] == retry["image_paths"] != failed["image_paths"]
     review.fit.assert_not_called()
@@ -831,3 +832,61 @@ def test_pitch_refresh_requires_a_frozen_bundle(clip, legacy_bundle, tmp_path, m
     with pytest.raises(ValueError, match="--refit-review"):
         clip.invoke(*args, "--review-bundle", legacy_bundle, "--refit-review")
     assert not dest.exists()
+
+
+def test_api_retries_cross_window_merge_conflict_before_caching(clip):
+    request = api.call_multimodal_api
+    request.side_effect = [
+        (json.dumps({"flights": [{"contacts": [31, 34]}]}), {}),
+        (json.dumps({"evidence": {"cuts": [33]}}), {}),
+        (json.dumps({"remove": {"flights": [[31, 34]]}, "evidence": {"cuts": [33]}}), {}),
+    ]
+    clip.run(api)
+    assert request.call_count == 3
+    assert "Flight cannot span a camera cut" in request.call_args_list[2].kwargs["user_text"]
+    assert read(clip.out / "evidence.json")["cuts"] == [33]
+    review.fit.assert_called_once()
+
+
+def test_responses_api_retries_429_and_incomplete_sse_stream(monkeypatch):
+    class FakeResp:
+        def __init__(self, status_code, lines=(), ctype="text/event-stream"):
+            self.status_code = status_code
+            self.headers = {"content-type": ctype}
+            self._lines = [x.encode("utf-8") for x in lines]
+            self.text = "rate limited"
+
+        def iter_lines(self, decode_unicode=False):
+            yield from self._lines
+
+        def close(self):
+            pass
+
+    calls = iter(
+        [
+            FakeResp(429),
+            FakeResp(200, [": keep-alive", 'data: {"type":"response.output_text.delta","delta":"{\\"a\\":"}']),
+            FakeResp(
+                200,
+                [
+                    ": keep-alive",
+                    'data: {"type":"response.output_text.delta","delta":"{\\"ok\\":true}"}',
+                    'data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}',
+                ],
+            ),
+        ]
+    )
+    monkeypatch.setattr(api.requests, "post", lambda *a, **kw: next(calls))
+    monkeypatch.setattr(api.time, "sleep", lambda _s: None)
+    text, meta = api.call_multimodal_api(
+        provider="openai",
+        api_mode="responses",
+        model="fake",
+        system_prompt="sys",
+        user_text="Return JSON.",
+        image_paths=[],
+        api_key="test-key",
+        stream=True,
+    )
+    assert json.loads(text) == {"ok": True}
+    assert meta["total_tokens"] == 15

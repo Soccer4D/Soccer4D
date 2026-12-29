@@ -736,8 +736,25 @@ def _gait_pages(pack, views, cache, base, frames, motion, report):
     brief = pack["brief"]
     ids = set(pack["frame_ids"])
     depicted = {(p["frame_id"], p["id"]) for p in brief.get("pose_sequence", ())}
+    shown = set(depicted)
+    shown.update((row["frame_id"], row["id"]) for row in brief.get("poses", ()))
+    for f in brief.get("sampled_frames", ()):
+        if f in frames:
+            shown.update((f, _source_id(p)) for p in frames[f]["players"] if _source_id(p))
+
+    def _clip_alert(a):
+        fid, name = a["frame_id"], a["id"]
+        lo = hi = fid
+        while lo - 1 >= a["start"] and (lo - 1) in ids and (lo - 1, name) in shown:
+            lo -= 1
+        while hi + 1 <= a["end"] and (hi + 1) in ids and (hi + 1, name) in shown:
+            hi += 1
+        return a if (lo == a["start"] and hi == a["end"]) else {**a, "start": lo, "end": hi}
+
     alerts = [
-        a for a in report.get("alerts", ()) if a["frame_id"] in ids and (a["frame_id"], a["id"]) in depicted
+        _clip_alert(a)
+        for a in report.get("alerts", ())
+        if a["frame_id"] in ids and (a["frame_id"], a["id"]) in depicted
     ]
     if alerts:
         brief["gait_alerts"] = sorted(alerts, key=lambda a: -a["severity"])[:16]

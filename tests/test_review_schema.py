@@ -615,6 +615,12 @@ def test_cross_window_flight_uses_only_inspected_pixels_and_respects_cuts(replay
     for event in ({"cuts": [102]}, {"inferred_bounces": [102]}, {"contacts": [[102, "p1", "leftToe"]]}):
         with pytest.raises(ValueError):
             merge_reviews([validate_review({"evidence": event}, window(), replay)], replay, previous=state)
+        with pytest.raises(ValueError, match="cut|bounce"):
+            validate_review(
+                {"evidence": event, "flights": [{"contacts": [101, 110]}]},
+                window(),
+                replay,
+            )
 
 
 def test_flight_fit_on_source_images_then_cache_and_undo(tmp_path, replay):
@@ -658,3 +664,18 @@ def test_flight_fit_on_source_images_then_cache_and_undo(tmp_path, replay):
     cleared = write_review(merge_reviews([undo], replay, previous=state), base, output)
     assert cleared["flights"] == [] and "flight_result" not in cleared
     assert not (output / "flight/review.json").exists()
+
+
+def test_review_user_prompt_filters_previous_staff_to_local_actors(replay):
+    first = validate_review({"evidence": {"staff": ["p1"]}}, window(101, 102, 103), replay)
+    second = validate_review({"evidence": {"staff": ["p3"]}}, window(106, 107, 108), replay)
+    state = merge_reviews([first, second], replay)
+    assert state["evidence"]["staff"] == ["p1", "p3"]
+    local_pack = window(101, 102, 103)
+    local_pack["brief"]["actors"] = [["p1", "away", 101, 103, 102]]
+    prompt = json.loads(review_user_prompt(local_pack, previous=state).split("\n", 1)[1])
+    assert prompt["previous"]["evidence"]["staff"] == ["p1"]
+    empty_pack = window(101, 102)
+    empty_pack["brief"]["actors"] = []
+    empty_prompt = json.loads(review_user_prompt(empty_pack, previous=state).split("\n", 1)[1])
+    assert empty_prompt["previous"]["evidence"]["staff"] == []

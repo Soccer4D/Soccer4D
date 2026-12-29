@@ -355,3 +355,35 @@ class ReviewImagesTest(TestCase):
                 near = np.where(np.max(np.abs(colors - [30, 210, 95]), axis=1) < 5)[0]
                 self.assertTrue(len(far) > 20 and len(near) > 20 and far.max() < near.min())
                 self.assertIn("evidence.notes", b["guide"]["comparison.jpg"])
+
+    def test_gait_alerts_are_clipped_to_shown_contiguous_frames(self):
+        alert = {
+            "id": "p8",
+            "frame_id": 446,
+            "kind": "foot_slide",
+            "start": 444,
+            "end": 450,
+            "severity": 3.5,
+            "reason": "check slide",
+        }
+        report = {"alerts": [dict(alert)]}
+        frames = {
+            446: {"frameId": 446, "players": [{"id": "p8"}]},
+            447: {"frameId": 447, "players": [{"id": "p8"}]},
+            448: {"frameId": 448, "players": [{"id": "p8"}]},
+        }
+        pack = {
+            "frame_ids": [445, 446, 447, 448, 449],
+            "images": [Path("/tmp/comparison.jpg")],
+            "brief": {
+                "pose_sequence": [{"frame_id": 446, "id": "p8"}],
+                "sampled_frames": [447],
+                "guide": {},
+            },
+        }
+        review._gait_pages(pack, {}, Path("/tmp"), Path("/tmp"), frames, {}, report)
+        # Frame 446 is in pose_sequence and 447 in sampled_frames; 445 and 448 are unshown.
+        self.assertEqual(pack["brief"]["gait_alerts"][0]["start"], 446)
+        self.assertEqual(pack["brief"]["gait_alerts"][0]["end"], 447)
+        # Full-clip report alerts remain untouched for gait_audit.json.
+        self.assertEqual((report["alerts"][0]["start"], report["alerts"][0]["end"]), (444, 450))

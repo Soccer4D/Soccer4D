@@ -340,9 +340,20 @@ def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=
     return packs
 
 
-def _collect(packs, source, previous, request, tag, detail=False, *, final=False, mock=False):
+def _collect(
+    packs,
+    source,
+    previous,
+    request,
+    tag,
+    detail=False,
+    *,
+    final=False,
+    mock=False,
+    prior_patches=(),
+):
     """Expose the exact model input on disk, including for headless reviews."""
-    from .review_schema import REVIEW_SYSTEM_PROMPT, review_user_prompt
+    from .review_schema import REVIEW_SYSTEM_PROMPT, merge_reviews, review_user_prompt
 
     patches, missing = [], []
     for pack in packs:
@@ -382,18 +393,29 @@ def _collect(packs, source, previous, request, tag, detail=False, *, final=False
             missing.append(str(reply))
         else:
             request_id = f"{tag}/{path.name}"
+            attempt_text = text
             for attempt in (1, 2):
-                raw = request(system, text, pack["images"], f"{request_id}/{attempt}")
+                raw = request(system, attempt_text, pack["images"], f"{request_id}/{attempt}")
                 (path / f"response_{attempt}.txt").write_text(raw, encoding="utf-8")
                 try:
                     patch = checked_reply(
                         raw, pack, source, previous=previous, final=final, detail=detail, mock=mock
                     )
+                    if not final:
+                        merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
                 except (TypeError, KeyError, ValueError) as exc:
                     if attempt == 2:
                         raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
-                    text += "\n上次 JSON 校验未通过。请依据原图重新输出合规的完整 JSON。\n" + str(exc)[:450]
-                    (path / "retry_prompt.txt").write_text(text, encoding="utf-8")
+                    snippet = raw.strip()
+                    if len(snippet) > 12000:
+                        snippet = snippet[:11800] + "\n...[truncated]..."
+                    attempt_text = (
+                        text
+                        + "\n上次 JSON 校验未通过。请保留有效观测，只修正报错位置并输出完整合规的 JSON（仍须包含 pose_checks 等必填字段）。\n"
+                        + f"校验报错：{str(exc)[:450]}\n"
+                        + (f"上次输出：\n{snippet}" if snippet else "上次输出为空。")
+                    )
+                    (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
                     continue
                 _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
                 patches.append(patch)
@@ -554,7 +576,14 @@ def run_review(args, *, request: Callable | None = None, mock=False):
                 actor_ids=actors,
             )
             details, missing = _collect(
-                more, source, previous, request, tag + "/detail", detail=True, mock=mock
+                more,
+                source,
+                previous,
+                request,
+                tag + "/detail",
+                detail=True,
+                mock=mock,
+                prior_patches=patches,
             )
             if missing:
                 return _pending(folder, missing)

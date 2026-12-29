@@ -183,6 +183,20 @@ def _b64_image(path: Path) -> str:
     return base64.b64encode(path.read_bytes()).decode("ascii")
 
 
+def _sse_needs_retry(text: str, completed: bool) -> bool:
+    """Retry only when an SSE stream ended early with empty or truncated JSON."""
+    if completed:
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return True
+    try:
+        json.loads(stripped)
+    except json.JSONDecodeError:
+        return True
+    return False
+
+
 def call_multimodal_api(
     *,
     provider: str,
@@ -242,7 +256,7 @@ def call_multimodal_api(
         for _attempt in range(1, _max_attempts + 1):
             try:
                 resp = requests.post(url, headers=req_headers, json=payload, timeout=timeout_s, stream=stream)
-                if resp.status_code in (500, 502, 503, 504, 520, 521, 522, 523, 524, 530) and _attempt < _max_attempts:
+                if resp.status_code in (429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 530) and _attempt < _max_attempts:
                     _wait_s = min(60, 5 * (2 ** (_attempt - 1)))
                     print(
                         f"[API Pipeline]   transient HTTP {resp.status_code} on attempt {_attempt}/{_max_attempts}, "
@@ -260,15 +274,25 @@ def call_multimodal_api(
                 if stream and "text/event-stream" in ctype:
                     content_parts: List[str] = []
                     reasoning_chars = 0
+                    stream_done = False
                     last_log_t = t0
                     for raw_bytes in resp.iter_lines(decode_unicode=False):
+                        now = time.perf_counter()
                         if not raw_bytes:
                             continue
                         line = raw_bytes.decode("utf-8", errors="replace").strip()
                         if not line.startswith("data:"):
+                            if now - last_log_t >= 15.0:
+                                print(
+                                    f"[API Pipeline]   waiting(/responses)... {now - t0:.0f}s "
+                                    f"(reasoning_chars={reasoning_chars}, content_chars={sum(len(x) for x in content_parts)})",
+                                    flush=True,
+                                )
+                                last_log_t = now
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            stream_done = True
                             break
                         try:
                             ev = json.loads(data_str)
@@ -284,6 +308,7 @@ def call_multimodal_api(
                             if isinstance(d, str):
                                 content_parts.append(d)
                         elif et == "response.completed":
+                            stream_done = True
                             robj = ev.get("response") or {}
                             if isinstance(robj.get("usage"), dict):
                                 usage = robj["usage"]
@@ -296,7 +321,6 @@ def call_multimodal_api(
                             raise RuntimeError(
                                 f"OpenAI Responses stream error ({et}): {json.dumps(ev, ensure_ascii=False)[:500]}"
                             )
-                        now = time.perf_counter()
                         if now - last_log_t >= 15.0:
                             print(
                                 f"[API Pipeline]   streaming(/responses)... {now - t0:.0f}s "
@@ -305,6 +329,18 @@ def call_multimodal_api(
                             )
                             last_log_t = now
                     text = "".join(content_parts)
+                    if _sse_needs_retry(text, stream_done):
+                        if _attempt < _max_attempts:
+                            _wait_s = min(60, 5 * (2 ** (_attempt - 1)))
+                            print(
+                                f"[API Pipeline]   incomplete SSE stream(/responses) on attempt {_attempt}/{_max_attempts}, "
+                                f"retrying in {_wait_s}s ...",
+                                flush=True,
+                            )
+                            resp.close()
+                            time.sleep(_wait_s)
+                            continue
+                        raise RuntimeError("Incomplete SSE stream from OpenAI Responses API")
                 else:
                     data = resp.json()
                     text = data.get("output_text") or ""
@@ -400,16 +436,26 @@ def call_multimodal_api(
                 if stream and "text/event-stream" in ctype:
                     content_parts: List[str] = []
                     reasoning_chars = 0
+                    stream_done = False
                     usage = {}
                     last_log_t = t0
                     for raw_bytes in resp.iter_lines(decode_unicode=False):
+                        now = time.perf_counter()
                         if not raw_bytes:
                             continue
                         line = raw_bytes.decode("utf-8", errors="replace").strip()
                         if not line.startswith("data:"):
+                            if now - last_log_t >= 15.0:
+                                print(
+                                    f"[API Pipeline]   waiting... {now - t0:.0f}s "
+                                    f"(reasoning_chars={reasoning_chars}, content_chars={sum(len(x) for x in content_parts)})",
+                                    flush=True,
+                                )
+                                last_log_t = now
                             continue
                         data_str = line[5:].strip()
                         if data_str == "[DONE]":
+                            stream_done = True
                             break
                         try:
                             chunk = json.loads(data_str)
@@ -418,6 +464,8 @@ def call_multimodal_api(
                         if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                             usage = chunk["usage"]
                         for ch in chunk.get("choices") or []:
+                            if ch.get("finish_reason") is not None:
+                                stream_done = True
                             delta = ch.get("delta") or {}
                             rc = delta.get("reasoning_content") or delta.get("reasoning")
                             if isinstance(rc, str) and rc:
@@ -425,7 +473,6 @@ def call_multimodal_api(
                             ct_part = delta.get("content")
                             if isinstance(ct_part, str) and ct_part:
                                 content_parts.append(ct_part)
-                        now = time.perf_counter()
                         if now - last_log_t >= 15.0:
                             print(
                                 f"[API Pipeline]   streaming... {now - t0:.0f}s "
@@ -434,6 +481,18 @@ def call_multimodal_api(
                             )
                             last_log_t = now
                     text = "".join(content_parts)
+                    if _sse_needs_retry(text, stream_done):
+                        if _attempt < _max_attempts:
+                            _wait_s = min(60, 5 * (2 ** (_attempt - 1)))
+                            print(
+                                f"[API Pipeline]   incomplete SSE stream on attempt {_attempt}/{_max_attempts}, "
+                                f"retrying in {_wait_s}s ...",
+                                flush=True,
+                            )
+                            resp.close()
+                            time.sleep(_wait_s)
+                            continue
+                        raise RuntimeError("Incomplete SSE stream from OpenAI-compatible API")
                 else:
                     data = resp.json()
                     text = data["choices"][0]["message"]["content"]
