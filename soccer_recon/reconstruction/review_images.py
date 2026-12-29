@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -49,23 +50,49 @@ def _playwright():
     return node, env
 
 
+def _webgl_workers(count: int, min_per_worker: int = 16) -> int:
+    raw = os.environ.get("SOCCER_WEBGL_WORKERS", "").strip()
+    if raw.isdigit() and int(raw) >= 1:
+        cap = int(raw)
+    else:
+        cap = min(4, max(1, (os.cpu_count() or 1) // 2))
+    if count < 2 * min_per_worker:
+        return 1
+    return max(1, min(cap, count // min_per_worker))
+
+
 def capture_frames(replay: Path, output: Path, ids: Sequence[int]):
     """Capture full-resolution original-camera frames without opening a local port."""
     node, env = _playwright()
     output.mkdir(parents=True, exist_ok=True)
-    command = [node, str(Path(__file__).with_name("review_capture.cjs"))]
-    request = {"web": str(_web(replay).resolve()), "output": str(output.resolve()), "ids": list(ids)}
-    process = subprocess.run(
-        command,
-        check=False,
-        input=json.dumps(request),
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=90 + len(ids) * 10,
-    )
-    if process.returncode:
-        raise RuntimeError(f"Local WebGL review failed: {process.stderr.strip()}")
+    web_dir = str(_web(replay).resolve())
+    out_dir = str(output.resolve())
+    script = str(Path(__file__).with_name("review_capture.cjs"))
+    id_list = list(ids)
+    workers = _webgl_workers(len(id_list))
+
+    def _run(chunk: list[int]):
+        request = {"web": web_dir, "output": out_dir, "ids": chunk}
+        process = subprocess.run(
+            [node, script],
+            check=False,
+            input=json.dumps(request),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=90 + len(chunk) * 10,
+        )
+        if process.returncode:
+            raise RuntimeError(f"Local WebGL review failed: {process.stderr.strip()}")
+
+    if workers <= 1:
+        _run(id_list)
+        return
+    step = math.ceil(len(id_list) / workers)
+    shards = [id_list[i : i + step] for i in range(0, len(id_list), step)]
+    with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+        for fut in [pool.submit(_run, shard) for shard in shards]:
+            fut.result()
 
 
 def _windows(frames, size, frame_ids):
@@ -191,7 +218,7 @@ def _grid(path, title, tiles, cols, *, strips=()):
         canvas[y + 22 : y + 22 + strip_h, 7:-7] = cv2.resize(
             tex, (width - 14, strip_h), interpolation=cv2.INTER_AREA
         )
-    if not cv2.imwrite(str(path), canvas, [cv2.IMWRITE_JPEG_QUALITY, 94]):
+    if not cv2.imwrite(str(path), canvas, [cv2.IMWRITE_JPEG_QUALITY, 85]):
         raise OSError(path)
 
 

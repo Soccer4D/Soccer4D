@@ -223,3 +223,33 @@ def test_reused_source_id_requires_new_verdict_and_stops_neighbour_expansion(tmp
     previous = {"evidence": {"contacts": [[43, "p8", "rightFoot"]]}}
     focus, _ = pose_focus(tmp_path, tmp_path, previous)
     assert focus == {42: ["p8"], 43: ["p8"]}
+
+
+def test_pose_focus_bounds_prior_uncertain_and_fix_spans(tmp_path):
+    source = {
+        "meta": {"fps": 50},
+        "frames": [
+            {
+                "frameId": t,
+                "imageSize": [1920, 1080],
+                "players": [
+                    {"id": "p8", "box": [20, 5, 55, 80]},
+                    {"id": "p9", "box": [120, 5, 155, 80]},
+                ],
+            }
+            for t in range(1, 61)
+        ],
+    }
+    (tmp_path / "web").mkdir()
+    write(tmp_path / "web/data.json", source)
+    write(tmp_path / "vlm_plan.json", {})
+    prior = [
+        {"id": "p8", "frame_id": 30, "start": 1, "end": 60, **dict.fromkeys(PARTS, "ok"), "head": "uncertain"},
+        {"id": "p9", "frame_id": 30, "start": 1, "end": 60, **dict.fromkeys(PARTS, "ok"), "legs": "fix"},
+    ]
+    focus, _ = pose_focus(tmp_path, tmp_path, None, prior)
+    p8_frames = sorted(t for t, names in focus.items() if "p8" in names)
+    p9_frames = sorted(t for t, names in focus.items() if "p9" in names)
+    assert p8_frames == [28, 29, 30, 31, 32]
+    assert 1 in p9_frames and 60 in p9_frames and 30 in p9_frames
+    assert len(p9_frames) < 25

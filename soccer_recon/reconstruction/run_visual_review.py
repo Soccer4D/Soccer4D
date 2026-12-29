@@ -11,6 +11,7 @@ import hashlib
 import json
 import shutil
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .review_actions import (
@@ -340,6 +341,18 @@ def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=
     return packs
 
 
+def _retry_prompt(base_text: str, raw: str, exc: Exception) -> str:
+    snippet = raw.strip()
+    if len(snippet) > 12000:
+        snippet = snippet[:11800] + "\n...[truncated]..."
+    return (
+        base_text
+        + "\n上次 JSON 校验未通过。请保留有效观测，只修正报错位置并输出完整合规的 JSON（仍须包含 pose_checks 等必填字段）。\n"
+        + f"校验报错：{str(exc)[:450]}\n"
+        + (f"上次输出：\n{snippet}" if snippet else "上次输出为空。")
+    )
+
+
 def _collect(
     packs,
     source,
@@ -351,12 +364,14 @@ def _collect(
     final=False,
     mock=False,
     prior_patches=(),
+    concurrency: int = 1,
 ):
     """Expose the exact model input on disk, including for headless reviews."""
     from .review_schema import REVIEW_SYSTEM_PROMPT, merge_reviews, review_user_prompt
 
-    patches, missing = [], []
-    for pack in packs:
+    prepared = []
+    missing = []
+    for idx, pack in enumerate(packs):
         path = pack["images"][0].parent
         text = review_user_prompt(pack, previous=None if final else previous)
         if detail:
@@ -376,22 +391,34 @@ def _collect(
         reply = path / "reply.json"
         if reply.exists():
             try:
-                patches.append(
-                    checked_reply(
-                        reply.read_text(encoding="utf-8"),
-                        pack,
-                        source,
-                        previous=previous,
-                        final=final,
-                        detail=detail,
-                        mock=mock,
-                    )
+                patch = checked_reply(
+                    reply.read_text(encoding="utf-8"),
+                    pack,
+                    source,
+                    previous=previous,
+                    final=final,
+                    detail=detail,
+                    mock=mock,
                 )
             except (TypeError, KeyError, ValueError) as exc:
                 raise ValueError(f"Invalid saved evidence {reply}: {exc}") from exc
+            prepared.append((idx, pack, path, system, text, reply, patch))
         elif request is None:
             missing.append(str(reply))
         else:
+            prepared.append((idx, pack, path, system, text, reply, None))
+
+    if request is None:
+        return [item[6] for item in prepared], missing
+
+    pending = [item for item in prepared if item[6] is None]
+    workers = max(1, int(concurrency or 1))
+    if workers <= 1 or len(pending) <= 1:
+        patches = []
+        for _, pack, path, system, text, reply, cached in prepared:
+            if cached is not None:
+                patches.append(cached)
+                continue
             request_id = f"{tag}/{path.name}"
             attempt_text = text
             for attempt in (1, 2):
@@ -406,20 +433,69 @@ def _collect(
                 except (TypeError, KeyError, ValueError) as exc:
                     if attempt == 2:
                         raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
-                    snippet = raw.strip()
-                    if len(snippet) > 12000:
-                        snippet = snippet[:11800] + "\n...[truncated]..."
-                    attempt_text = (
-                        text
-                        + "\n上次 JSON 校验未通过。请保留有效观测，只修正报错位置并输出完整合规的 JSON（仍须包含 pose_checks 等必填字段）。\n"
-                        + f"校验报错：{str(exc)[:450]}\n"
-                        + (f"上次输出：\n{snippet}" if snippet else "上次输出为空。")
-                    )
+                    attempt_text = _retry_prompt(text, raw, exc)
                     (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
                     continue
                 _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
                 patches.append(patch)
                 break
+        return patches, missing
+
+    def _run_window(item):
+        idx, pack, path, system, text, reply, _ = item
+        request_id = f"{tag}/{path.name}"
+        attempt_text = text
+        for attempt in (1, 2):
+            raw = request(system, attempt_text, pack["images"], f"{request_id}/{attempt}")
+            (path / f"response_{attempt}.txt").write_text(raw, encoding="utf-8")
+            try:
+                patch = checked_reply(
+                    raw, pack, source, previous=previous, final=final, detail=detail, mock=mock
+                )
+                if not final:
+                    merge_reviews([*prior_patches, patch], source, previous=previous)
+            except (TypeError, KeyError, ValueError) as exc:
+                if attempt == 2:
+                    raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
+                attempt_text = _retry_prompt(text, raw, exc)
+                (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
+                continue
+            if final:
+                _save(reply, {"pose_checks": patch["pose_checks"]})
+            return idx, patch, raw
+        raise AssertionError("unreachable")
+
+    results = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
+        futures = [pool.submit(_run_window, item) for item in pending]
+        for fut in futures:
+            idx, patch, raw = fut.result()
+            results[idx] = (patch, raw)
+
+    patches = []
+    for idx, pack, path, system, text, reply, cached in prepared:
+        if cached is not None:
+            patches.append(cached)
+            continue
+        patch, raw = results[idx]
+        if not final:
+            try:
+                merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
+            except (TypeError, KeyError, ValueError) as exc:
+                request_id = f"{tag}/{path.name}"
+                retry_text = _retry_prompt(text, raw, exc)
+                (path / "retry_prompt.txt").write_text(retry_text, encoding="utf-8")
+                raw2 = request(system, retry_text, pack["images"], f"{request_id}/merge_retry")
+                (path / "response_merge_retry.txt").write_text(raw2, encoding="utf-8")
+                try:
+                    patch = checked_reply(
+                        raw2, pack, source, previous=previous, final=final, detail=detail, mock=mock
+                    )
+                    merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
+                except (TypeError, KeyError, ValueError) as exc2:
+                    raise ValueError(f"Invalid visual review {request_id}: {exc2}") from exc2
+            _save(reply, patch)
+        patches.append(patch)
     return patches, missing
 
 
@@ -487,7 +563,7 @@ def _qa(base, folder, state):
     return selected
 
 
-def run_review(args, *, request: Callable | None = None, mock=False):
+def run_review(args, *, request: Callable | None = None, mock=False, concurrency: int = 1):
     """Resume a review from source-aligned requests, then save the fit and its review status."""
     from .review_schema import merge_reviews, write_review
 
@@ -559,7 +635,9 @@ def run_review(args, *, request: Callable | None = None, mock=False):
             prior_checks=assessment["checks"],
             actor_ids=actors,
         )
-        patches, missing = _collect(packs, source, previous, request, tag, mock=mock)
+        patches, missing = _collect(
+            packs, source, previous, request, tag, mock=mock, concurrency=concurrency
+        )
         if missing:
             return _pending(folder, missing)
         assessment = audit(packs, patches, source, mock)
@@ -584,6 +662,7 @@ def run_review(args, *, request: Callable | None = None, mock=False):
                 detail=True,
                 mock=mock,
                 prior_patches=patches,
+                concurrency=concurrency,
             )
             if missing:
                 return _pending(folder, missing)
@@ -631,7 +710,9 @@ def run_review(args, *, request: Callable | None = None, mock=False):
             actor_ids=actors,
         )
         targets = [p for p in packs if p["brief"].get("pose_targets")]
-        checks, missing = _collect(targets, source, previous, request, tag, final=True)
+        checks, missing = _collect(
+            targets, source, previous, request, tag, final=True, concurrency=concurrency
+        )
         if missing:
             return _pending(folder, missing)
         verification = len(targets)

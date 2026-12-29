@@ -679,3 +679,85 @@ def test_review_user_prompt_filters_previous_staff_to_local_actors(replay):
     empty_pack["brief"]["actors"] = []
     empty_prompt = json.loads(review_user_prompt(empty_pack, previous=state).split("\n", 1)[1])
     assert empty_prompt["previous"]["evidence"]["staff"] == []
+
+
+def test_review_user_prompt_compacts_pose_sequence_and_gait_views(replay):
+    pack = window(101, 102)
+    pack["brief"]["pose_sequence"] = [
+        {
+            "frame_id": 101,
+            "id": "p1",
+            "actor_id": "p1",
+            "kit": "away",
+            "crop": [10, 20, 40, 40],
+            "head_crop": [15, 22, 12, 10],
+            "yaw": 12.345,
+            "elevation": -4.56,
+            "roll": 0.12,
+            "screen_right_yaw": 18.78,
+            "relative_yaw": -6.43,
+            "page": "pose_sequence_01.jpg",
+        }
+    ]
+    pack["brief"]["gait_views"] = [{"id": "p1", "frame_id": 101, "page": "gait_sequence_01.jpg"}]
+    prompt = json.loads(review_user_prompt(pack).split("\n", 1)[1])
+    assert prompt["brief"]["pose_sequence_cols"][:3] == ["frame_id", "id", "actor_id"]
+    assert prompt["brief"]["pose_sequence"] == [
+        [
+            101,
+            "p1",
+            "p1",
+            "away",
+            [10, 20, 40, 40],
+            [15, 22, 12, 10],
+            12.3,
+            -4.6,
+            0.1,
+            18.8,
+            -6.4,
+            "pose_sequence_01.jpg",
+        ]
+    ]
+    assert prompt["brief"]["gait_views_cols"] == ["id", "frame_id", "page"]
+    assert prompt["brief"]["gait_views"] == [["p1", 101, "gait_sequence_01.jpg"]]
+    assert isinstance(pack["brief"]["pose_sequence"][0], dict)
+
+
+def test_occlusion_order_rejects_far_player_vs_player_pairs(replay):
+    edited = deepcopy(replay)
+    for f in edited["frames"]:
+        f["players"][0]["box"] = [90, 40, 110, 80]
+        f["players"][1]["box"] = [10, 10, 20, 30]
+    validate_review({"evidence": {"occlusion_order": [[101, 103, "p1", "front"]]}}, window(), edited)
+    with pytest.raises(ValueError, match="ball-vs-player"):
+        validate_review({"evidence": {"occlusion_order": [[101, 103, "p2", "front"]]}}, window(), edited)
+
+
+def test_solve_flights_rejects_poor_ballistic_reprojection(tmp_path, replay):
+    base, output = tmp_path / "base", tmp_path / "review"
+    (base / "web").mkdir(parents=True)
+    (base / "raw_jsons").mkdir()
+    for f in replay["frames"]:
+        fid = f["frameId"]
+        im = np.zeros((120, 200, 3), dtype=np.uint8)
+        u = 100 + 2 * (fid - 101)
+        v = 30 if fid % 2 == 0 else 95
+        f["visualUv"] = [u, v]
+        cv2.circle(im, (u, v), 3, (255, 255, 255), -1)
+        assert cv2.imwrite(str(base / "raw_jsons" / f"{fid:011d}.jpg"), im)
+    write(base / "web/data.json", replay)
+    patch = validate_review(
+        {
+            "flights": [
+                {
+                    "contacts": [101, 110],
+                    "image_landmarks": [[101, 100, 95], [104, 106, 30], [107, 112, 95], [110, 118, 30]],
+                    "accepted_from_visual_review": [[101, 110]],
+                }
+            ]
+        },
+        window(),
+        replay,
+    )
+    with pytest.raises(ValueError, match="ballistic fit rejected"):
+        write_review(merge_reviews([patch], replay), base, output)

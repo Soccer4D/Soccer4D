@@ -55,7 +55,8 @@ REVIEW_SYSTEM_PROMPT = (
  "flights":[{"contacts":[起球帧,接球帧],"image_landmarks":[[f,u,v]],"accepted_from_visual_review":[[a,b]],"rejected_from_visual_review":{"模糊帧号":原因},"notes":[依据]}]
 }
 球衣键限 home、away、gk、referee、gk_home、gk_away。仅确需改色时提交 kits，新增门将球衣必须给 shirt_rgb，颜色为 0 到 255 整数。条纹可用 none、vertical、chest_band、shoulders。仅可确认的可见球心可写入 image_centres。在本轮任意球心修正会替换该帧旧可见性判断。
-flights 仅适用于完整、无中间触碰和跳切、有起止触点的长传。跨窗使用相同的两个全片触点 all_contacts，可超出当前窗口。也可将端点写成 {"frame_id":f,"xyz":[x,y,z]} 来修正端点位置。仅标注本窗画面中的粗定位 image_landmarks 与已确认球可见的 accepted_from_visual_review，供运动差分实测，定位本身不算实测。rejected_from_visual_review 写明难以确认的帧及理由。真画外段保留 offscreen。
+occlusion_order 仅表示球相对球员 id 的前后关系（front=球比该人靠近相机，behind=球在人后），只在球与该人在原画接近或重叠时填写，禁止用于记录人与人之间的遮挡。
+flights 仅适用于完整、单段纯空中、无中间触碰/弹地/跳切且检测器丢帧或偏离的长传（如球飞入看台背景漏检时）。禁止对贴地滚球、多次弹地或检测器已稳定贴合的球路提交 flights。跨窗使用相同的两个全片触点 all_contacts，可超出当前窗口。也可将端点写成 {"frame_id":f,"xyz":[x,y,z]} 来修正端点位置。仅标注本窗画面中的粗定位 image_landmarks 与已确认球可见的 accepted_from_visual_review，供运动差分实测，定位本身不算实测。rejected_from_visual_review 写明难以确认的帧及理由。真画外段保留 offscreen。
 head_orientations 是头脸的世界坐标朝向估计，单位为度。偏航 yaw 从场地 +X 转向 +Y 为正，范围 [-180,180]。仰角 elevation 向上为正，范围 [-90,90]。侧倾 roll 绕面朝方向按右手定则为正，范围 [-180,180]。参考 brief.pose_sequence 中同帧同 ID 的当前 yaw、elevation、roll 与相机的 screen_right_yaw。朝画面右侧的侧脸可从 screen_right_yaw 起估，朝左侧则相差 180 度，结合脸部可见程度和相邻帧确认朝向相机或背离相机。当前值只是模型估计，缺相机依据或头脸不可辨时不要编造角度。
 每条头向轨迹至少两个严格递增的关键帧，包含动作前后过渡。所有关键帧必须在本次 frame_ids 内，全段同一初始 ID 持续出现，不跨切镜、缺帧或换人。同一回复中同人轨迹不可重叠。后续回复或补图可用重叠片段更新同帧关键帧，其余关键帧保留。重做整段时先按 previous 中完整起止帧撤销，再提交修订。
 gait 可选。用原片连续帧的鞋袜、膝盖、重心及相对草皮或白线的位置判断起落，考虑镜头移动。普通直线走跑用 stride，同一脚连续支撑用 plant，有离地证据的摆脚用 swing。仅 plant 和 swing 填 side，按球员自身解剖侧写 left 或 right。同一脚同一帧不可同时支撑和摆动。转身、出脚、扑救、倒地等需要解除普通步态约束的区间用 free，仍在走跑但上肢另有动作时用 free_arms 只释放上身。不要把整段跑动套在特殊动作上，stride 与 free 不能重叠。
@@ -91,11 +92,47 @@ def _gait_mode(mode, side=...):
         raise ValueError("Expected gait mode stride, free or free_arms without a side")
 
 
+def _compact_brief(brief: dict) -> dict:
+    """Serialize dense per-frame tables as compact column+row arrays without mutating brief.json."""
+    out = dict(brief)
+    seq = out.get("pose_sequence")
+    if seq and isinstance(seq[0], dict) and "crop" in seq[0] and "page" in seq[0]:
+        cols = ["frame_id", "id"]
+        if any("actor_id" in r for r in seq):
+            cols.append("actor_id")
+        cols.extend(
+            [
+                "kit",
+                "crop",
+                "head_crop",
+                "yaw",
+                "elevation",
+                "roll",
+                "screen_right_yaw",
+                "relative_yaw",
+                "page",
+            ]
+        )
+        out["pose_sequence_cols"] = cols
+        out["pose_sequence"] = [
+            [round(r[c], 1) if isinstance(r.get(c), float) else r.get(c) for c in cols] for r in seq
+        ]
+    gviews = out.get("gait_views")
+    if gviews and isinstance(gviews[0], dict) and {"id", "frame_id", "page"} <= gviews[0].keys():
+        out["gait_views_cols"] = ["id", "frame_id", "page"]
+        out["gait_views"] = [[r["id"], r["frame_id"], r["page"]] for r in gviews]
+    return out
+
+
 def review_user_prompt(pack: dict, *, previous: dict | None = None) -> str:
     """Show only previous evidence relevant to this window, never full mesh arrays."""
     ids = set(pack["frame_ids"])
     lo, hi = min(ids), max(ids)
-    content = {"window_id": pack["window_id"], "frame_ids": sorted(ids), "brief": pack["brief"]}
+    content = {
+        "window_id": pack["window_id"],
+        "frame_ids": sorted(ids),
+        "brief": _compact_brief(pack["brief"]),
+    }
     if previous:
 
         def intersects(a, b):
@@ -282,6 +319,29 @@ class _Window:
         ):
             raise ValueError(f"Actor {name!r} absent at {start}..{end or start}")
         return name
+
+    def ball_near_actor(self, a, b, name, side):
+        """Reject player-vs-player occlusion pairs where the ball never approaches the player."""
+        checked = False
+        for fid in range(a, b + 1):
+            f = self.frames.get(fid)
+            if not f:
+                continue
+            uv = f.get("visualUv") or f.get("reprojection")
+            p = next((x for x in f["players"] if x.get("sourceId", x["id"]) == name), None)
+            if not uv or not p or not p.get("box"):
+                return
+            x, y, r, bt = p["box"]
+            scale = max(bt - y, r - x, 1.0)
+            dist = math.hypot(max(x - uv[0], 0.0, uv[0] - r), max(y - uv[1], 0.0, uv[1] - bt)) / scale
+            checked = True
+            if dist <= 1.5:
+                return
+        if checked:
+            raise ValueError(
+                f"occlusion_order [{a},{b},{name},{side}] is only for ball-vs-player depth "
+                f"where the ball passes near {name}, not player-vs-player occlusion"
+            )
 
     def pixel(self, f, uv):
         size = self.frames[f].get("imageSize") or self.default_size
@@ -489,9 +549,11 @@ def validate_review(reply: str | dict, pack: dict, replay: dict) -> dict:
         ctx.span(*_list(r, 2))
     for r in ev.get("occlusion_order", []):
         a, b, name, side = _list(r, 4)
-        ctx.actor(name, *ctx.span(a, b))
+        a, b = ctx.span(a, b)
+        ctx.actor(name, a, b)
         if side not in ("front", "behind"):
             raise ValueError("Occlusion order requires front or behind")
+        ctx.ball_near_actor(a, b, name, side)
     for r in ev.get("height_guides", []):
         a, b, w = _list(r, 3)
         ctx.span(a, b)
@@ -838,6 +900,13 @@ def _solve_flights(flights, base):
         if not solver.valid.any():
             raise ValueError(f"No image support for flight {_span(s)}. Inspect the source crops")
         fit = solver.result()
+        p50, p95, mx = fit["statistics"]["reprojection_p50_p95_max_px"]
+        vis_n = fit["statistics"]["visibility"].get("visible", 0)
+        if vis_n < 3 or p95 > 12.0 or mx > 25.0:
+            raise ValueError(
+                f"Flight {_span(s)} ballistic fit rejected (visible={vis_n}, p95={p95:.1f}px, max={mx:.1f}px); "
+                "split at bounces or omit flights for rolling/bouncing balls"
+            )
         stats.append(fit["statistics"])
         notes += fit["notes"]
         for row in fit["frames"]:

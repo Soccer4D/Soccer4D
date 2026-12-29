@@ -6,13 +6,14 @@ import json
 import math
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
 import cv2
 import numpy as np
 
-from .review_images import _gait_observation, _playwright, _read, _source_id, _web
+from .review_images import _gait_observation, _playwright, _read, _source_id, _web, _webgl_workers
 
 SIZE = 164  # Match the body crops in review_images._sequence_tile.
 # WebGL's yaw points from the target towards the camera.
@@ -166,37 +167,57 @@ def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]
     output.mkdir(parents=True, exist_ok=True)
     node, env = _playwright()
     files = {}
+    script = str(Path(__file__).with_suffix(".cjs"))
+    workers = _webgl_workers(len(plan))
     with tempfile.TemporaryDirectory(dir=output) as temp:
-        request = {
-            "web": str(web),
-            "output": str(Path(temp).resolve()),
-            "size": SIZE,
-            "jobs": plan,
-            "views": _VIEWS,
-        }
-        process = subprocess.run(
-            [node, str(Path(__file__).with_suffix(".cjs"))],
-            input=json.dumps(request, allow_nan=False),
-            text=True,
-            capture_output=True,
-            env=env,
-            timeout=90 + 10 * len(plan),
-            check=False,
-        )
-        if process.returncode:
-            raise RuntimeError(f"Multiview WebGL review failed: {process.stderr.strip()}")
+        temp_root = Path(temp).resolve()
+
+        def _run_shard(shard_idx: int, shard_plan: list[dict]) -> list[tuple[Path, dict]]:
+            shard_dir = temp_root if workers <= 1 else temp_root / f"shard_{shard_idx}"
+            shard_dir.mkdir(parents=True, exist_ok=True)
+            request = {
+                "web": str(web),
+                "output": str(shard_dir),
+                "size": SIZE,
+                "jobs": shard_plan,
+                "views": _VIEWS,
+            }
+            process = subprocess.run(
+                [node, script],
+                input=json.dumps(request, allow_nan=False),
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=90 + 10 * len(shard_plan),
+                check=False,
+            )
+            if process.returncode:
+                raise RuntimeError(f"Multiview WebGL review failed: {process.stderr.strip()}")
+            return [(shard_dir, job) for job in shard_plan]
+
+        if workers <= 1:
+            shard_outputs = [_run_shard(0, plan)]
+        else:
+            step = math.ceil(len(plan) / workers)
+            shards = [plan[i : i + step] for i in range(0, len(plan), step)]
+            with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+                shard_outputs = [
+                    f.result() for f in [pool.submit(_run_shard, k, s) for k, s in enumerate(shards)]
+                ]
+
         staged = {}
-        for i, job in enumerate(plan):
-            fid, sid = job["frame_id"], job["id"]
-            files[fid, sid] = {}
-            for view in _VIEWS:
-                src = Path(temp) / f"{i}_{view}.jpg"
-                image = cv2.imread(str(src))
-                if image is None or image.shape[:2] != (SIZE, SIZE):
-                    raise RuntimeError(f"Invalid {view} WebGL image for {sid} at frame {fid}")
-                dest = output / f"{fid}_{quote(sid, safe='')}_{view}.jpg"
-                staged[src] = dest
-                files[fid, sid][view] = dest
+        for shard_rows in shard_outputs:
+            for i, (shard_dir, job) in enumerate(shard_rows):
+                fid, sid = job["frame_id"], job["id"]
+                files[fid, sid] = {}
+                for view in _VIEWS:
+                    src = shard_dir / f"{i}_{view}.jpg"
+                    image = cv2.imread(str(src))
+                    if image is None or image.shape[:2] != (SIZE, SIZE):
+                        raise RuntimeError(f"Invalid {view} WebGL image for {sid} at frame {fid}")
+                    dest = output / f"{fid}_{quote(sid, safe='')}_{view}.jpg"
+                    staged[src] = dest
+                    files[fid, sid][view] = dest
         for src, dest in staged.items():
             src.replace(dest)
     return [dict(frame_id=fid, id=sid, **files[fid, sid]) for fid, sid in keys]

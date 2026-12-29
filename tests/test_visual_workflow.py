@@ -102,6 +102,8 @@ def clip(tmp_path, monkeypatch):
                 "fake",
                 "--api-key",
                 "test-placeholder",
+                "--api-concurrency",
+                "1",
             ]
         if actor:
             options.extend(["--review-actor", actor])
@@ -890,3 +892,51 @@ def test_responses_api_retries_429_and_incomplete_sse_stream(monkeypatch):
     )
     assert json.loads(text) == {"ok": True}
     assert meta["total_tokens"] == 15
+
+
+def test_api_parallel_visual_review_handles_cross_window_conflict_and_detail_tiers(clip):
+    request = api.call_multimodal_api
+    seen_details = []
+
+    def respond(*, image_paths, user_text, **kwargs):
+        seen_details.append({p.name: d for p, d in image_paths})
+        folder = image_paths[0][0].parent
+        if folder.name == "window_0001":
+            return json.dumps({"flights": [{"contacts": [31, 34]}]}), {}
+        if "Flight cannot span a camera cut" in user_text:
+            return json.dumps({"remove": {"flights": [[31, 34]]}, "evidence": {"cuts": [33]}}), {}
+        return json.dumps({"evidence": {"cuts": [33]}}), {}
+
+    request.side_effect = respond
+    clip.invoke(
+        api,
+        "--review-base",
+        clip.base,
+        "--work-dir",
+        clip.out,
+        "--review-rounds",
+        1,
+        "--review-window",
+        2,
+        "--device",
+        "cpu",
+        "--config",
+        clip.base / "missing.yml",
+        "--provider",
+        "openai",
+        "--model",
+        "fake",
+        "--api-key",
+        "test-placeholder",
+        "--overview-detail",
+        "low",
+        "--zoom-detail",
+        "high",
+        "--api-concurrency",
+        "2",
+    )
+    assert request.call_count == 3
+    assert read(clip.out / "evidence.json")["cuts"] == [33]
+    assert all(d["comparison.jpg"] == "low" and d["actors.jpg"] == "low" for d in seen_details)
+    assert all(d["pose.jpg"] == "high" and d["ball.jpg"] == "high" for d in seen_details)
+    review.fit.assert_called_once()

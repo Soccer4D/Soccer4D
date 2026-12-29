@@ -109,11 +109,20 @@ def pose_focus(base, replay, previous, prior_checks=()):
     for row in alerts(replay):
         pin(row["frame_id"], row["id"], row["reason"], radius)
     for row in prior_checks:
-        if any(row[k] != "ok" for k in PARTS):
+        if any(row[k] == "fix" for k in PARTS):
             pin(row["frame_id"], row["id"], "上轮仍需核查", radius)
-            for t in range(row["start"], row["end"] + 1):
-                if row["id"] in available.get(t, ()):
-                    focus[t].add(row["id"])
+            span = row["end"] - row["start"]
+            if span <= 2 * radius:
+                for t in range(row["start"], row["end"] + 1):
+                    if row["id"] in available.get(t, ()):
+                        focus[t].add(row["id"])
+            else:
+                step = max(1, span // 8)
+                for t in sorted({row["start"], row["end"], *range(row["start"], row["end"] + 1, step)}):
+                    if row["id"] in available.get(t, ()):
+                        focus[t].add(row["id"])
+        elif any(row[k] == "uncertain" for k in PARTS):
+            pin(row["frame_id"], row["id"], "上轮仍需核查", min(radius, 2))
     for key in ("annotations", "silhouette_bounds"):
         for row in pose.get(key, []):
             pin(row["frame_id"], row["id"], "复查修订姿态", 1)

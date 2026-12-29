@@ -21,7 +21,9 @@ import base64
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -821,12 +823,21 @@ def _review_images(chunks, reports, profile):
     return images
 
 
+_OVERVIEW_REVIEW_IMAGES = {"comparison.jpg", "actors.jpg"}
+
+
 def _visual_pass(args, profile, usage):
     """Use the same prompts and image packs that the Chat reviewer reads."""
     from soccer_recon.reconstruction.run_visual_review import _save, run_review
 
     usage.update(profile=profile["profile_name"], provider=profile["provider"], model=profile["model"])
     path = args.work_dir / "api_usage.json"
+    lock = threading.Lock()
+    review_effort = getattr(args, "review_reasoning_effort", None)
+    if review_effort is not None:
+        review_effort = _normalize_reasoning_effort(review_effort)
+    else:
+        review_effort = profile["reasoning_effort"]
 
     def save():
         _save(path, usage)
@@ -843,28 +854,36 @@ def _visual_pass(args, profile, usage):
                     "api_key",
                     "base_url",
                     "timeout_s",
-                    "reasoning_effort",
                     "stream",
                     "api_mode",
                     "temperature",
                     "max_tokens",
                 )
             }
+            params["reasoning_effort"] = review_effort
+            image_paths = [
+                (p, profile["overview_detail"] if p.name in _OVERVIEW_REVIEW_IMAGES else profile["zoom_detail"])
+                for p in images
+            ]
             reply, meta = call_multimodal_api(
                 system_prompt=system,
                 user_text=text,
-                image_paths=[(p, profile["zoom_detail"]) for p in images],
+                image_paths=image_paths,
                 **params,
             )
-        usage["api_calls"].append(
-            dict(meta, stage="visual_review", request=tag, profile=profile["profile_name"])
-        )
-        save()
+        with lock:
+            usage["api_calls"].append(
+                dict(meta, stage="visual_review", request=tag, profile=profile["profile_name"])
+            )
+            save()
         return reply
 
     if not path.exists():
         save()
-    usage["visual_review"] = run_review(args, request=request, mock=profile["provider"] == "mock")
+    concurrency = 1 if profile["provider"] == "mock" else max(1, int(getattr(args, "api_concurrency", 1) or 1))
+    usage["visual_review"] = run_review(
+        args, request=request, mock=profile["provider"] == "mock", concurrency=concurrency
+    )
     usage["reconstruct_summary"] = json.loads((args.work_dir / "reconstruct_summary.json").read_text())
     save()
 
@@ -896,6 +915,8 @@ def main() -> None:
     ap.add_argument("--overview-detail", choices=["low", "high", "auto"], default=None, help="Override OpenAI vision detail for overview/curve sheets.")
     ap.add_argument("--zoom-detail", choices=["low", "high", "auto"], default=None, help="Override OpenAI vision detail for zoomed event crops.")
     ap.add_argument("--reasoning-effort", type=str, default=None, help="Override reasoning effort from config (e.g. none, minimal, low, medium, high, xhigh, max; empty string to omit).")
+    ap.add_argument("--review-reasoning-effort", type=str, default=None, help="Optional reasoning effort override for --visual-review calls only (e.g. medium or low to cut latency).")
+    ap.add_argument("--api-concurrency", type=int, default=4, help="Concurrent API requests for Stage 1 chunks and visual review windows (default 4; set 1 for sequential).")
     ap.add_argument("--stream", dest="stream", action="store_true", default=None, help="Force SSE streaming for OpenAI-compatible calls.")
     ap.add_argument("--no-stream", dest="stream", action="store_false", help="Disable SSE streaming for OpenAI-compatible calls.")
     ap.add_argument("--timeout-s", type=int, default=None, help="Override HTTP read timeout (seconds) from config.")
@@ -1050,19 +1071,19 @@ def main() -> None:
     f_end = int(pack_meta.get("frame_range", chunks_meta[-1]["frame_range"])[1])
     api_calls_log: List[Dict[str, Any]] = []
 
-    # One planning request per visual window.
-    chunk_plans: List[Dict[str, Any]] = []
-    for ch in chunks_meta:
+    # One planning request per visual window (parallelized across chunks when --api-concurrency > 1).
+    def _plan_chunk(ch: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         cid = int(ch.get("chunk_id", 1))
         vp_c = ch["vlm_pack"]
         brief_c = json.loads(Path(vp_c["llm_brief"]).read_text(encoding="utf-8"))
         user_text_c = build_user_prompt(brief_c)
         stage_tag = f"plan_chunk_{cid:02d}" if is_chunked else "plan"
+        local_calls: List[Dict[str, Any]] = []
 
         if prof["provider"] == "mock":
             print(f"[API Pipeline] Provider=mock ({stage_tag}, frames {brief_c['frame_range']}) -> generating local heuristic plan (0 API tokens)...", flush=True)
             plan_c_raw = build_mock_plan_from_brief(brief_c)
-            api_calls_log.append(
+            local_calls.append(
                 {
                     "stage": stage_tag,
                     "chunk_id": cid,
@@ -1095,8 +1116,7 @@ def main() -> None:
                     cached_obj = json.loads(cached_chunk_path.read_text(encoding="utf-8"))
                     if isinstance(cached_obj, dict) and ("fitg_segments" in cached_obj or "skipped_segments" in cached_obj):
                         print(f"[API Pipeline] Reusing cached {cached_chunk_path.name}", flush=True)
-                        chunk_plans.append(cached_obj)
-                        continue
+                        return cached_obj, local_calls
                 except Exception:
                     pass
             plan_c_raw = None
@@ -1123,7 +1143,7 @@ def main() -> None:
                 call_meta["attempt"] = _attempt + 1
                 call_meta["frame_range"] = brief_c["frame_range"]
                 call_meta["profile"] = prof["profile_name"]
-                api_calls_log.append(call_meta)
+                local_calls.append(call_meta)
                 (work_dir / raw_reply_name).write_text(raw_reply, encoding="utf-8")
                 try:
                     plan_c_raw = extract_json_object(raw_reply)
@@ -1143,7 +1163,22 @@ def main() -> None:
             (work_dir / f"vlm_plan_chunk_{cid:02d}.json").write_text(
                 json.dumps(plan_c_raw, indent=2, ensure_ascii=False), encoding="utf-8"
             )
-        chunk_plans.append(plan_c_raw)
+        return plan_c_raw, local_calls
+
+    stage1_workers = 1 if prof["provider"] == "mock" else max(1, int(args.api_concurrency or 1))
+    chunk_plans: List[Dict[str, Any]] = []
+    if stage1_workers > 1 and len(chunks_meta) > 1:
+        with ThreadPoolExecutor(max_workers=min(stage1_workers, len(chunks_meta))) as pool:
+            futs = [pool.submit(_plan_chunk, ch) for ch in chunks_meta]
+            for fut in futs:
+                p_obj, c_logs = fut.result()
+                chunk_plans.append(p_obj)
+                api_calls_log.extend(c_logs)
+    else:
+        for ch in chunks_meta:
+            p_obj, c_logs = _plan_chunk(ch)
+            chunk_plans.append(p_obj)
+            api_calls_log.extend(c_logs)
 
     if is_chunked:
         plan = merge_chunk_plans(
