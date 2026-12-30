@@ -125,7 +125,33 @@ python scripts/api_reconstruct.py --images-dir frames --fps 50 --preview
 
 默认处理整个片段。只重建视频前 100 帧时，加 `--frame-start 0 --frame-end 99`。起止帧均包含在内，视频从第 0 帧开始，图片沿用文件名里的帧号。
 
-**这个脚本现在默认开启视觉复核。** Chat 和 API 都会先联合修正一次，有新证据需要调整时才再拟合一次，最后验收实际渲染。加 `--review-rounds 1` 可限定为一次修正和只读验收。只生成初版可用 `--no-visual-review`。详见[请求量和费用估算](docs/VISUAL_REVIEW.md#estimate-api-usage)。
+#### 选择修正轮数（Chat 和 API）
+
+两种方式默认开启视觉复核，**最多修正两轮**。省略 `--review-rounds` 等同于 `--review-rounds 2`。最终只读验收不占修正轮数。
+
+| API 参数 | Chat 提示词可加 | 修正后如何处理 |
+| --- | --- | --- |
+| `--review-rounds 1` | 只做一次联合修正，随后只读验收。 | 验收新渲染。发现问题也只记录，不再修改。 |
+| `--review-rounds 2`（默认） | 最多修正两轮。 | 首轮后复查新渲染。有新的实质性修订时才再次拟合，并对新结果做只读验收。否则首轮复查即为最终验收。 |
+
+<details>
+<summary>复制两种模式的 API 命令</summary>
+
+**一次联合修正**
+
+```bash
+python scripts/api_reconstruct.py --video clip.mp4 --review-rounds 1 --preview
+```
+
+**最多两轮修正（默认）**
+
+```bash
+python scripts/api_reconstruct.py --video clip.mp4 --review-rounds 2 --preview
+```
+
+</details>
+
+两种模式都会在 `qa/pose_audit.json` 中记录未解决和无法确认的问题。只生成初版可用 `--no-visual-review`。详见[请求量和费用估算](docs/VISUAL_REVIEW.md#estimate-api-usage)。
 
 <details>
 <summary>视觉复核如何逐窗执行（两种方式共用）</summary>

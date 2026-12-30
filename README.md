@@ -132,7 +132,33 @@ python scripts/api_reconstruct.py --images-dir frames --fps 50 --preview
 
 By default the script processes the entire clip. To limit it to the first 100 video frames, add `--frame-start 0 --frame-end 99`. Both endpoints count. Images use the frame numbers in their filenames.
 
-**Visual review is now on by default in this script.** Both Chat and API combine corrections in the first fit, allow a second fit when new evidence requires it and verify the final render. Use `--review-rounds 1` for one fit followed by read-only verification. For an initial reconstruction only, use `--no-visual-review`. See [API usage and costs](docs/VISUAL_REVIEW.md#estimate-api-usage).
+#### Choose a correction limit in Chat or API
+
+Both entry points enable visual review by default and allow **up to two corrections**. Omitting `--review-rounds` is equivalent to `--review-rounds 2`. Final read-only verification does not count toward the limit.
+
+| API option | Optional Chat instruction | What happens after the first fit |
+| --- | --- | --- |
+| `--review-rounds 1` | Make one joint correction, then verify without editing. | Review the updated render and record any remaining issues without another fit. |
+| `--review-rounds 2` (default) | Allow up to two corrections. | Review the updated render. If new evidence calls for changes, fit again and verify the result in a read-only pass. Otherwise the first review serves as final verification. |
+
+<details>
+<summary>Copy the API commands for either mode</summary>
+
+**One joint correction**
+
+```bash
+python scripts/api_reconstruct.py --video clip.mp4 --review-rounds 1 --preview
+```
+
+**Up to two corrections (default)**
+
+```bash
+python scripts/api_reconstruct.py --video clip.mp4 --review-rounds 2 --preview
+```
+
+</details>
+
+Both modes record unresolved issues and uncertain judgments in `qa/pose_audit.json`. For an initial reconstruction only, use `--no-visual-review`. See [API usage and costs](docs/VISUAL_REVIEW.md#estimate-api-usage).
 
 <details>
 <summary>How visual review works (both entry points)</summary>
