@@ -425,6 +425,24 @@ python -m pytest -q -rs tests/
 
 </details>
 
+## 引用
+
+如果你在研究中使用了 Soccer4D，请引用[我们的论文](https://arxiv.org/abs/2612.42206)。
+
+```bibtex
+@misc{wang2026soccer4d,
+  title         = {{Soccer4D}: Monocular Match Reconstruction via Specialist Perception and Vision-Language Reasoning},
+  author        = {Yudian Wang and Renzhi Tian and Kaiwen Duan and Jiacheng Shao and
+                   Xinyue Huo and Pengfei Chen and Jiannan Ge and Yunning Cao and
+                   Sida He and Lingxi Xie and Honggang Qi and Qi Tian},
+  year          = {2026},
+  eprint        = {2612.42206},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI},
+  url           = {https://arxiv.org/abs/2612.42206}
+}
+```
+
 ## 许可说明
 
 Soccer4D 原创代码采用 [MITNC-1.0 许可证](LICENSE)。[第三方代码](third_party/README.md)、模型和数据遵循[各自的许可条款](docs/DATASETS.md#distribution-boundaries)。
