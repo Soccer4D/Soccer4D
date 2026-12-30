@@ -30,6 +30,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 import yaml
 
+from soccer_recon.reconstruction.frame_rate import resolve_fps
+from soccer_recon.reconstruction.latency import timed
 from soccer_recon.reconstruction.prompts import (
     REFLECTION_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
@@ -41,13 +43,22 @@ from soccer_recon.reconstruction.prompts import (
     merge_chunk_plans,
     validate_and_normalize_plan,
 )
-from soccer_recon.reconstruction.frame_rate import resolve_fps
 from soccer_recon.reconstruction.stage_preprocess import run_stage_preprocess
 from soccer_recon.calibration.camera_ball_refiner import CAMERA_REFINEMENT_VERSION, camera_cache_is_current
-from soccer_recon.reconstruction.stage_reconstruct import (
-    run_fitg_from_plan,
-    run_stage_reconstruct,
-)
+
+
+# Keep the CUDA and SMPL-X imports out of spawned CPU-only calibration workers.
+def run_fitg_from_plan(*args, **kwargs):
+    from .stage_reconstruct import run_fitg_from_plan as solve
+
+    return solve(*args, **kwargs)
+
+
+def run_stage_reconstruct(*args, **kwargs):
+    from .stage_reconstruct import run_stage_reconstruct as build
+
+    return build(*args, **kwargs)
+
 
 WORKSPACE = Path(__file__).resolve().parents[2]
 DEFAULT_API_CONFIG = WORKSPACE / "configs/vlm_api_config.yaml"
@@ -109,6 +120,7 @@ def resolve_model_profile(
     stream_override: Optional[bool] = None,
     timeout_s_override: Optional[int] = None,
     api_mode_override: Optional[str] = None,
+    check_config: bool = False,
 ) -> Dict[str, Any]:
     """Resolve final `(profile_name, provider, model, base_url, api_key, ...)` from config + optional CLI overrides."""
     profile_name = model_name or ""
@@ -130,6 +142,8 @@ def resolve_model_profile(
             else:
                 avail = ", ".join(sorted(models_map.keys()))
                 raise KeyError(f"Model profile '{model_name}' not found in {config_path}. Available: {avail}")
+        elif check_config and not provider_override:
+            raise ValueError(f"Select a valid default_model in {config_path} or pass --model-name.")
     elif model_name and not (provider_override and model_override):
         raise FileNotFoundError(f"Config file not found: {config_path}")
 
@@ -142,6 +156,26 @@ def resolve_model_profile(
     model = str(model_override or prof.get("model") or model_name or "gpt-4.1")
     base_url = _expand_env_value(base_url_override if base_url_override is not None else prof.get("base_url")) or None
     api_key = _expand_env_value(api_key_override if api_key_override is not None else prof.get("api_key")) or None
+    if check_config and provider != "mock":
+        if not (model_override or prof.get("model")):
+            raise ValueError(f"Missing vision model for {profile_name or provider}. Set model in the config or pass --model.")
+        if not base_url and (base_url_override or prof.get("base_url")):
+            raise ValueError(f"Missing endpoint for {profile_name}. Check base_url in {config_path}.")
+        names = {
+            "openai": ("OPENAI_API_KEY",),
+            "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+            "anthropic": ("ANTHROPIC_API_KEY",),
+        }.get(provider)
+        if not names:
+            raise ValueError(f"Unsupported API provider: {provider}")
+        if not api_key:
+            # An unexpanded key for a custom endpoint must never pick up an unrelated key.
+            if prof.get("api_key"):
+                variable = re.fullmatch(r"\$\{([A-Za-z_][A-Za-z_0-9]*)\}", str(prof["api_key"]))
+                hint = f"Set {variable[1]}" if variable else f"Check api_key in {config_path}"
+                raise ValueError(f"Missing API key for {profile_name}. {hint}.")
+            if not any(os.environ.get(name) for name in names):
+                raise ValueError(f"Set {names[0]} or configure api_key before starting the reconstruction.")
     overview_detail = str(overview_detail_override or prof.get("overview_detail") or "low")
     zoom_detail = str(zoom_detail_override or prof.get("zoom_detail") or "high")
     raw_effort = (
@@ -893,8 +927,11 @@ def _visual_pass(args, profile, usage):
     save()
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Mode 2: Headless Multimodal LLM API 3D Soccer Reconstruction Pipeline.")
+def build_parser(*, quickstart=False) -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        description="Headless Multimodal LLM API 3D Soccer Reconstruction Pipeline.",
+        add_help=not quickstart,
+    )
     ap.add_argument("--config", type=Path, default=DEFAULT_API_CONFIG, help="Multi-model YAML/JSON config file (url, api_key, model).")
     ap.add_argument("--model-name", "--profile", dest="model_name", type=str, default=None, help="Named model profile in --config (e.g. gpt-4.1, qwen-vl-max, gemini-2.5-pro, claude-sonnet-4, local-vllm, mock).")
     ap.add_argument("--list-models", action="store_true", help="List all configured model profiles in --config and exit.")
@@ -906,9 +943,12 @@ def main() -> None:
     ap.add_argument("--frame-start", type=int, default=None)
     ap.add_argument("--frame-end", type=int, default=None)
     ap.add_argument(
-        "--fps", type=float, default=None, help="Defaults to video average, 25 for images/raw records, or the saved rate on replay"
+        "--fps", type=float, default=None,
+        help="Read from video or supply for numbered images." if quickstart else "Defaults to video average, 25 for images/raw records, or the saved rate on replay"
     )
     ap.add_argument("--device", type=str, default="cuda:0")
+    ap.add_argument("--inference-devices", help="Use auto for all visible GPUs or list devices, e.g. cuda:0,cuda:1")
+    ap.add_argument("--refine-workers", type=int, help="Parallel independent camera fits (default auto, 1 serial)")
     ap.add_argument("--issia-ball-height-dir", type=Path, default=None)
 
     # Optional CLI overrides on top of --config profile
@@ -936,19 +976,24 @@ def main() -> None:
     ap.add_argument("--no-glb", action="store_true", help="Skip exporting glTF 2.0 web/scene.glb.")
     ap.add_argument("--export-offline-html", action="store_true", help="Also build self-contained zero-server web/offline_replay.html.")
     ap.add_argument("--render-videos", action="store_true", help="Also render web/orig_cam.mp4 and web/follow.mp4 via ffmpeg.")
-    from soccer_recon.reconstruction.run_visual_review import (
-        add_review_arguments,
-        reproduce,
-    )
+    from soccer_recon.reconstruction.run_visual_review import add_review_arguments
 
     add_review_arguments(ap)
     ap.add_argument(
         "--visual-review",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=quickstart,
         help="Compare the initial render with source frames and refine it, with additional vision calls",
     )
-    args = ap.parse_args()
+    return ap
 
+
+def main() -> None:
+    ap = build_parser()
+    run_pipeline(ap, ap.parse_args())
+
+
+def run_pipeline(ap: argparse.ArgumentParser, args: argparse.Namespace, *, check_config=False) -> None:
     if args.list_models:
         cfg = load_api_config_file(args.config)
         dflt = cfg.get("default_model")
@@ -969,6 +1014,8 @@ def main() -> None:
         ap.error("--review-actor requires --visual-review or --review-base")
     if args.review_bundle:
         # Even a missing API config or expired provider key must not affect replay.
+        from soccer_recon.reconstruction.run_visual_review import reproduce
+
         result = reproduce(args)
         usage = {
             "provider": "frozen_review",
@@ -1001,20 +1048,28 @@ def main() -> None:
         resume = args.reuse_preprocess and not (args.raw_dir or args.images_dir or args.video)
         args.fps = resolve_fps(args.fps, video=args.video, work_dir=args.work_dir if resume else None)
 
-    prof = resolve_model_profile(
-        config_path=args.config,
-        model_name=args.model_name,
-        provider_override=args.provider,
-        model_override=args.model,
-        base_url_override=args.base_url,
-        api_key_override=args.api_key,
-        overview_detail_override=args.overview_detail,
-        zoom_detail_override=args.zoom_detail,
-        reasoning_effort_override=args.reasoning_effort,
-        stream_override=args.stream,
-        timeout_s_override=args.timeout_s,
-        api_mode_override=args.api_mode,
-    )
+    try:
+        prof = resolve_model_profile(
+            config_path=args.config,
+            model_name=args.model_name,
+            provider_override=args.provider,
+            model_override=args.model,
+            base_url_override=args.base_url,
+            api_key_override=args.api_key,
+            overview_detail_override=args.overview_detail,
+            zoom_detail_override=args.zoom_detail,
+            reasoning_effort_override=args.reasoning_effort,
+            stream_override=args.stream,
+            timeout_s_override=args.timeout_s,
+            api_mode_override=args.api_mode,
+            check_config=check_config,
+        )
+    except (FileNotFoundError, ValueError, KeyError, yaml.YAMLError) as exc:
+        if not check_config:
+            raise
+        if isinstance(exc, yaml.YAMLError):
+            ap.error(f"Invalid YAML in {args.config}. Check indentation and quotes.")
+        ap.error(str(exc))
     print(
         f"[API Pipeline] Profile='{prof['profile_name']}' | provider={prof['provider']}({prof['api_mode']}) | model={prof['model']} "
         f"| reasoning_effort={prof['reasoning_effort'] or 'default'} | stream={prof['stream']} | timeout_s={prof['timeout_s']} "
@@ -1056,6 +1111,8 @@ def main() -> None:
             frame_end=args.frame_end,
             fps=args.fps,
             device=args.device,
+            inference_devices=args.inference_devices,
+            refine_workers=args.refine_workers,
             issia_ball_height_dir=args.issia_ball_height_dir,
             force_refine=args.force_refine,
             max_chunk_s=args.max_chunk_s,
@@ -1173,18 +1230,19 @@ def main() -> None:
 
     stage1_workers = 1 if prof["provider"] == "mock" else max(1, int(args.api_concurrency or 1))
     chunk_plans: List[Dict[str, Any]] = []
-    if stage1_workers > 1 and len(chunks_meta) > 1:
-        with ThreadPoolExecutor(max_workers=min(stage1_workers, len(chunks_meta))) as pool:
-            futs = [pool.submit(_plan_chunk, ch) for ch in chunks_meta]
-            for fut in futs:
-                p_obj, c_logs = fut.result()
+    with timed(work_dir, "planning"):
+        if stage1_workers > 1 and len(chunks_meta) > 1:
+            with ThreadPoolExecutor(max_workers=min(stage1_workers, len(chunks_meta))) as pool:
+                futs = [pool.submit(_plan_chunk, ch) for ch in chunks_meta]
+                for fut in futs:
+                    p_obj, c_logs = fut.result()
+                    chunk_plans.append(p_obj)
+                    api_calls_log.extend(c_logs)
+        else:
+            for ch in chunks_meta:
+                p_obj, c_logs = _plan_chunk(ch)
                 chunk_plans.append(p_obj)
                 api_calls_log.extend(c_logs)
-    else:
-        for ch in chunks_meta:
-            p_obj, c_logs = _plan_chunk(ch)
-            chunk_plans.append(p_obj)
-            api_calls_log.extend(c_logs)
 
     if is_chunked:
         plan = merge_chunk_plans(
@@ -1199,7 +1257,8 @@ def main() -> None:
     print(f"[API Pipeline] Saved vlm_plan.json | fitg_segments={len(plan['fitg_segments'])}, skipped={len(plan['skipped_segments'])}, bounces={plan['bounce_frames']}", flush=True)
 
     # Shared physics and conditional review.
-    fitg_res = run_fitg_from_plan(work_dir, plan, fps=args.fps)
+    with timed(work_dir, "fitg"):
+        fitg_res = run_fitg_from_plan(work_dir, plan, fps=args.fps)
     print(f"[API Pipeline] Stage 2 Fit-g done | needs_reflection={fitg_res['needs_reflection']} | segs={fitg_res['segment_reports']}", flush=True)
 
     if fitg_res["needs_reflection"] and not args.no_reflection and prof["provider"] != "mock":
@@ -1209,21 +1268,22 @@ def main() -> None:
         if ref_images:
             ref_text += "\nAttached sheets in order: " + ", ".join(f"{p.parent.name}/{p.name}" for p, _ in ref_images)
         try:
-            ref_reply, ref_meta = call_multimodal_api(
-                provider=prof["provider"],
-                model=prof["model"],
-                system_prompt=REFLECTION_SYSTEM_PROMPT,
-                user_text=ref_text,
-                image_paths=ref_images,
-                api_key=prof["api_key"],
-                base_url=prof["base_url"],
-                max_tokens=max(1200, prof["max_tokens"]),
-                temperature=prof["temperature"],
-                timeout_s=prof["timeout_s"],
-                reasoning_effort=prof["reasoning_effort"],
-                stream=prof["stream"],
-                api_mode=prof["api_mode"],
-            )
+            with timed(work_dir, "reflection"):
+                ref_reply, ref_meta = call_multimodal_api(
+                    provider=prof["provider"],
+                    model=prof["model"],
+                    system_prompt=REFLECTION_SYSTEM_PROMPT,
+                    user_text=ref_text,
+                    image_paths=ref_images,
+                    api_key=prof["api_key"],
+                    base_url=prof["base_url"],
+                    max_tokens=max(1200, prof["max_tokens"]),
+                    temperature=prof["temperature"],
+                    timeout_s=prof["timeout_s"],
+                    reasoning_effort=prof["reasoning_effort"],
+                    stream=prof["stream"],
+                    api_mode=prof["api_mode"],
+                )
         except (requests.RequestException, RuntimeError, ValueError, KeyError, IndexError) as exc:
             print(f"[API Pipeline WARN] Optional review failed ({type(exc).__name__}), keeping original plan.", flush=True)
             ref_reply, ref_meta = "{}", {"error": type(exc).__name__}
@@ -1244,7 +1304,8 @@ def main() -> None:
             (work_dir / "vlm_plan_before_review.json").write_text(plan_path.read_text(encoding="utf-8"), encoding="utf-8")
             plan = revised
             plan_path.write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
-            fitg_res = run_fitg_from_plan(work_dir, plan, fps=args.fps)
+            with timed(work_dir, "revised_fitg"):
+                fitg_res = run_fitg_from_plan(work_dir, plan, fps=args.fps)
 
     # ---- Stage 3-4: Dual-Ref 3D Ball + Solution 2 PBR Clothed 3D WebGL2 Builder ----
     print("[API Pipeline] Stage 3-4: Running Dual-Ref 3D solver + Solution 2 PBR WebGL2 builder...", flush=True)
@@ -1260,16 +1321,17 @@ def main() -> None:
         for name in ("vlm_plan.json", "fitg_review.json"):
             if (work_dir / name).is_file():
                 (initial / name).write_bytes((work_dir / name).read_bytes())
-    recon_summary = run_stage_reconstruct(
-        work_dir=initial,
-        plan=plan,
-        fps=args.fps,
-        run_fitg=False,
-        precomputed_fitg_reports=fitg_res["segment_reports"],
-        export_glb=not (args.no_glb or args.visual_review),
-        export_offline_html=args.export_offline_html and not args.visual_review,
-        render_videos=args.render_videos and not args.visual_review,
-    )
+    with timed(work_dir, "initial_build"):
+        recon_summary = run_stage_reconstruct(
+            work_dir=initial,
+            plan=plan,
+            fps=args.fps,
+            run_fitg=False,
+            precomputed_fitg_reports=fitg_res["segment_reports"],
+            export_glb=not (args.no_glb or args.visual_review),
+            export_offline_html=args.export_offline_html and not args.visual_review,
+            render_videos=args.render_videos and not args.visual_review,
+        )
 
     usage_report = {
         "profile": prof["profile_name"],

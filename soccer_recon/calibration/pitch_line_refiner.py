@@ -111,6 +111,33 @@ def build_standard_pitch_primitives(
     }
 
 
+def _dilate_at_candidates(turf: np.ndarray, candidates: np.ndarray, radius: int) -> np.ndarray:
+    """Exactly candidates & dilate(turf, ellipse), using binary row sums at ambiguous pixels."""
+    width = 2 * radius + 1
+    ellipse = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+    # Rectangular extrema are separable in OpenCV. An inscribed square accepts
+    # certain hits, while the circumscribed one rejects all distant candidates.
+    inner = 2 * int(radius / math.sqrt(2)) + 1
+    hits = cv2.dilate(turf, np.ones((inner, inner), np.uint8)) & candidates
+    possible = cv2.dilate(turf, np.ones((width, width), np.uint8)) & candidates
+    y, x = np.nonzero(possible ^ hits)
+    if not len(x):
+        return hits
+    if len(x) * width > turf.size:
+        return cv2.dilate(turf, ellipse) & candidates
+    # Each row of the exact OpenCV ellipse is one centered, contiguous run.
+    padded = cv2.copyMakeBorder(turf, radius, radius, radius, radius, cv2.BORDER_CONSTANT)
+    integral = cv2.integral(padded, sdepth=cv2.CV_32S)
+    half = ellipse.sum(axis=1, dtype=np.int32) // 2
+    rows = y[:, None] + np.arange(width)
+    left = x[:, None] + radius - half
+    right = x[:, None] + radius + half + 1
+    counts = (integral[rows + 1, right] - integral[rows, right]
+              - integral[rows + 1, left] + integral[rows, left])
+    hits[y, x] = np.any(counts, axis=1)
+    return hits
+
+
 def extract_pitch_white_line_features(
     bg_bgr: np.ndarray,
     exclude_boxes_xyxy: Optional[Sequence[Sequence[float]]] = None,
@@ -168,15 +195,12 @@ def extract_pitch_white_line_features(
     line_mask = ((line_score > thr) & (valid_area > 0) & (gray > 70.0)).astype(np.uint8)
 
     # Clean tiny isolated noise speckles while preserving thin 2px lines & penalty spot
-    n_c, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(line_mask, connectivity=8)
-    clean_lines = np.zeros_like(line_mask)
-    for c_i in range(1, n_c):
-        area = int(st_c[c_i, cv2.CC_STAT_AREA])
-        bw = int(st_c[c_i, cv2.CC_STAT_WIDTH])
-        bh = int(st_c[c_i, cv2.CC_STAT_HEIGHT])
-        # Keep lines (elongated or large) and compact penalty spots (area >= 12)
-        if area >= 24 or max(bw, bh) >= 14:
-            clean_lines[lbl_c == c_i] = 1
+    _, lbl_c, st_c, _ = cv2.connectedComponentsWithStats(line_mask, connectivity=8)
+    # A single label lookup replaces a full-frame scan for every retained component.
+    keep = ((st_c[:, cv2.CC_STAT_AREA] >= 24) | (st_c[:, cv2.CC_STAT_WIDTH] >= 14)
+            | (st_c[:, cv2.CC_STAT_HEIGHT] >= 14)).astype(np.uint8)
+    keep[0] = 0
+    clean_lines = keep[lbl_c]
 
     # 3. Compute local line orientation (via structure tensor on line_score) to build
     #    both isotropic/oriented distance transforms AND 1-px ridge-thinned centerline distance transforms!
@@ -230,8 +254,7 @@ def extract_pitch_white_line_features(
     # Also allow goalposts slightly outside eroded turf (bright white vertical posts above goal line!)
     white_non_turf = ((s_ch < 48) & (v_ch > 155) & (diff > 18.0)).astype(np.uint8)
     # Keep only near the pitch border (dilated turf minus eroded turf) so crowd/ad-boards aren't included
-    border_band = cv2.dilate(turf, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (95, 95)))
-    goal_candidates = (white_non_turf & border_band).astype(np.uint8)
+    goal_candidates = _dilate_at_candidates(turf, white_non_turf, 47)
     lines_with_goal = np.clip(clean_lines | goal_candidates, 0, 1).astype(np.uint8)
     # IMPORTANT: Keep intact `goal_candidates` for goalposts (above turf, grass `line_score` NMS does not apply!)
     ridge_with_goal = np.clip(ridge_all | goal_candidates, 0, 1).astype(np.uint8)
@@ -382,10 +405,11 @@ def refine_camera_with_pitch_lines(
     in_img = (z0 > 2.0) & (u0 >= margin_x) & (u0 <= W - margin_x) & (v0 >= margin_y) & (v0 <= H - margin_y)
 
     # Filter ground-line points to those inside/near the detected green turf (excludes top ad-board overlap)
-    turf_dil = cv2.dilate(feats["turf_mask"], cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35)))
     ui0 = np.clip(np.round(u0).astype(np.int32), 0, W - 1)
     vi0 = np.clip(np.round(v0).astype(np.int32), 0, H - 1)
-    on_turf = turf_dil[vi0, ui0] > 0
+    points = np.zeros_like(feats["turf_mask"])
+    points[vi0, ui0] = 1
+    on_turf = _dilate_at_candidates(feats["turf_mask"], points, 17)[vi0, ui0] > 0
     # Exclude far touchline if it sits right along the top ad-board border (< 55 px from top)
     keep = in_img & (on_turf | is_goal_all) & (~((v0 < 52.0) & (~is_goal_all)))
 

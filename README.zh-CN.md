@@ -40,7 +40,7 @@ python -c "import torch, torchvision; print(torch.__version__, torchvision.__ver
 python -m playwright install chromium
 ```
 
-后续命令均在仓库根目录运行。推理默认使用 `cuda:0`，视觉复核需要支持 WebGL2 的 Chromium。导出 MP4 还需安装带 `libx264` 的 FFmpeg。
+后续命令均在仓库根目录运行。视觉复核需要支持 WebGL2 的 Chromium。导出 MP4 还需安装带 `libx264` 的 FFmpeg。
 
 ### 2. 下载重建资源
 
@@ -95,11 +95,11 @@ done
 
 #### 方式一：在 Chat 中重建（推荐）
 
-打开项目仓库，选择能查看图像并执行命令的智能体。填入视频路径、起始帧、结束帧和原始帧率后，发送以下提示词。
+在能查看图片和执行命令的智能体里打开项目，发送一句话即可。
 
-> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。对重点球员逐帧比较原画、骨架与原机位渲染，检查头部朝向、左右肢体、触球和遮挡。最多修正两轮，验收最终动作并说明未解决的问题，保存复现包并启动本地网页预览。
+> 请按 `soccer-3d-reconstruction` 重建 `clip.mp4`，复核重点球员的动作和触球，保存复现包并打开本地预览。
 
-起止帧都包含在内。视频从第 0 帧计数。使用图片目录时，请填写文件名里的帧号。例如，25 fps 视频的第 0–99 帧一共是 4 秒。
+如果输入是编号图片，请说明目录和原始帧率，例如 `frames/`（50 fps）。只重建一段时再注明起止帧号。
 
 如果智能体没有自动找到 Skill，可以让它读取当前仓库的 [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md)。
 
@@ -111,19 +111,21 @@ done
 cp -n configs/vlm_api_config.example.yaml configs/vlm_api_config.yaml
 ```
 
-配置完成后，下面这条命令会处理一段 25 fps 视频的前 100 帧。若输入为编号图片，请把 `--video /path/to/clip.mp4` 换成 `--images-dir /path/to/frames`，并相应修改起止帧号。
+**视频**会自动读取帧率。
 
 ```bash
-python scripts/api_reconstruct.py \
-  --config configs/vlm_api_config.yaml --model-name example \
-  --video /path/to/clip.mp4 --frame-start 0 --frame-end 99 --fps 25 \
-  --work-dir outputs/clip --visual-review \
-  --review-window 60 --review-rounds 2 --review-steps 260
+python scripts/api_reconstruct.py --video clip.mp4 --preview
 ```
 
-上例共 100 帧，两轮完整复核需要 4 次请求，最终验收最多再加 2 次。每次请求会带上该窗口的全部图页，图片增多可能增加费用。初始规划、按需进行的物理检查、补图请求和重试另计。实际调用统计见 `api_usage.json`。
+**编号图片**需要注明原始帧率。
 
-初版存放在 `outputs/clip/initial/`，复核后的网页在 `outputs/clip/web/`。若复核中断，可保留原工作目录与复核设置，移除原始输入和帧参数，改用 `--review-base outputs/clip/initial` 继续。
+```bash
+python scripts/api_reconstruct.py --images-dir frames --fps 50 --preview
+```
+
+默认处理整个片段。只重建视频前 100 帧时，加 `--frame-start 0 --frame-end 99`。起止帧均包含在内，视频从第 0 帧开始，图片沿用文件名里的帧号。
+
+**这个脚本现在默认开启视觉复核。** Chat 和 API 都会先联合修正一次，有新证据需要调整时才再拟合一次，最后验收实际渲染。加 `--review-rounds 1` 可限定为一次修正和只读验收。只生成初版可用 `--no-visual-review`。详见[请求量和费用估算](docs/VISUAL_REVIEW.md#estimate-api-usage)。
 
 <details>
 <summary>视觉复核如何逐窗执行（两种方式共用）</summary>
@@ -136,12 +138,14 @@ python scripts/api_reconstruct.py \
 
 ### 4. 检查重建结果
 
-重建完成后，智能体会打开预览。对照原片与渲染画面，旋转视角检查脚与球的接触位置。
+Chat 会打开本地预览。API 加 `--preview` 时，打开终端显示的链接即可，按 `Ctrl+C` 停止服务。远程运行时请转发对应端口。批处理可省略 `--preview`。
+
+API 每次会在 `outputs/` 下新建目录。下文中的 `outputs/clip` 请替换为终端显示的目录。回放在 `web/`，复现包在 `review_bundle/`。另见[断点续跑](docs/VISUAL_REVIEW.md#resume-an-interrupted-api-review)和[并行与耗时统计](docs/GUIDE.md#parallel-execution-and-timing)。
 
 <details>
 <summary>重新打开回放并检查导出文件</summary>
 
-重新打开时，将服务目录指向智能体给出的复核版 `web/` 目录。上面的 API 示例可以执行以下命令，然后打开[本机预览](http://127.0.0.1:8739/)。
+将服务目录指向复核版 `web/`，运行以下命令后打开[本机预览](http://127.0.0.1:8739/)。
 
 ```bash
 python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web

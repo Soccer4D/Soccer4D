@@ -22,6 +22,7 @@ import math
 import shutil
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,6 +41,7 @@ import smplx
 import torch
 
 from soccer_recon.reconstruction.frame_rate import resolve_fps
+from soccer_recon.reconstruction.latency import timed
 from soccer_recon.reconstruction.ball3d_physics_wrapper import (
     distort_norm_xy,
     parse_frame_ball_2d,
@@ -61,7 +63,7 @@ from soccer_recon.reconstruction.export_bundle import (
 )
 from soccer_recon.calibration.pitch_texture import build_pitch_mosaic as _build_pitch_mosaic
 from soccer_recon.reconstruction.player_pose_engine import (
-    _fk_joints_world,
+    _fk_world_sequence,
     build_pose_mesh_qa_sheet,
     fuse_actor_pose_sequence,
     load_canonical_smplx_rig,
@@ -151,11 +153,24 @@ def run_fitg_from_plan(
             per_frame_bp[i] = None
     count = sum(bp is not None for bp in per_frame_bp)
     phys_out["stats"].update(covered_frames=count, coverage_ratio=round(count / len(frame_ids), 4))
+    changed = []
     for jp, rec, bp in zip(json_paths, recs, per_frame_bp):
         if "ball_physics" in rec and rec["ball_physics"] == bp:
             continue
         rec["ball_physics"] = bp
-        jp.write_text(json.dumps(rec, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+        changed.append((jp, rec))
+
+    # Commit independent frame files before returning, including cleared predictions.
+    def save_frame(item):
+        path, record = item
+        path.write_text(json.dumps(record, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+    if len(changed) >= 16:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(save_frame, changed))
+    else:
+        for item in changed:
+            save_frame(item)
 
     seg_reports = []
     fitted = iter(phys_out["fitted_segments"])
@@ -1005,9 +1020,14 @@ def solve_dual_ref_ball(
 # ---------------------------------------------------------------------------
 # Stage 4: Dynamic Solution 2 PBR Kits, Pitch Mosaic, SMPL-X Anim & WebGL2 App
 # ---------------------------------------------------------------------------
-def _generate_pbr_kits(out_dir: Path, kits_spec: Dict[str, Any]) -> None:
-    tmpl = Image.open((WORKSPACE / "assets/appearance/kit_template.png" if (WORKSPACE / "assets/appearance/kit_template.png").exists() else WEB_TEMPLATE_DIR / "kit_template.png")).convert("RGBA")
+def _generate_pbr_kits(out_dir: Path, kits_spec: Dict[str, Any], *, only: Optional[str] = None) -> None:
+    template = WORKSPACE / "assets/appearance/kit_template.png"
+    if not template.is_file():
+        template = WEB_TEMPLATE_DIR / "kit_template.png"
+    tmpl = Image.open(template).convert("RGBA")
     for kname in ("home", "away", "gk", "referee"):
+        if only is not None and kname != only:
+            continue
         sp = kits_spec[kname]
         shirt = tuple(int(c) for c in sp["shirt_rgb"])
         stripe = tuple(int(c) for c in sp["stripe_rgb"])
@@ -1056,6 +1076,16 @@ def _generate_pbr_kits(out_dir: Path, kits_spec: Dict[str, Any]) -> None:
         img.save(out_dir / f"kit_{kname}.png")
 
 
+def _track_actors(recs, cams, raw_dir, fps, preview_dir=None):
+    N = len(recs)
+    ball_uvs = np.full((N, 2), np.nan, dtype=np.float64)
+    for i, r in enumerate(recs):
+        b2 = parse_frame_ball_2d(r)
+        if b2 is not None:
+            ball_uvs[i] = [b2[0], b2[1]]
+    return track_scene_actors(recs, cams, raw_dir, fps=fps, ball_uvs=ball_uvs, preview_dir=preview_dir)
+
+
 def _build_players_pbr_anim(
     out_dir: Path,
     raw_dir: Path,
@@ -1067,17 +1097,14 @@ def _build_players_pbr_anim(
     pose_overrides: Optional[Dict[str, Any]] = None,
     qa_pose_mesh_path: Optional[Path] = None,
     k1s: Optional[np.ndarray] = None,
+    valid_tracks: Optional[List[dict]] = None,
 ) -> Tuple[List[List[dict]], List[dict], List[dict], List[List[dict]]]:
     """Track actors (shared IDs with Stage 0 pose audit), assign kits, and reconstruct smooth grounded 3D mesh poses."""
     N = len(recs)
     frame_ids = [int(r["frame_id"]) for r in recs]
 
-    ball_uvs = np.full((N, 2), np.nan, dtype=np.float64)
-    for i, r in enumerate(recs):
-        b2 = parse_frame_ball_2d(r)
-        if b2 is not None:
-            ball_uvs[i] = [b2[0], b2[1]]
-    valid_tracks = track_scene_actors(recs, cams, raw_dir, fps=fps, ball_uvs=ball_uvs)
+    if valid_tracks is None:
+        valid_tracks = _track_actors(recs, cams, raw_dir, fps)
 
     # Assign kits cleanly by RGB distance to VLM kit palette + YOLO class/position cues
     kit_rgbs = {k: np.asarray(kits_spec[k]["shirt_rgb"], dtype=np.float64) for k in ("home", "away", "gk", "referee")}
@@ -1177,19 +1204,18 @@ def _build_players_pbr_anim(
             else "缺少原始 3D Mesh 时的兜底姿态。"
         )
 
+        jw, G = _fk_world_sequence(
+            R_root, R_body, xy_refined, j_rest, parents, sole_drop, z_pelvis_refined,
+        )
+        mats = G[:, :, :3, :4].astype(np.float32)
+        offsets = (G[:, :, :3, :3] @ j_rest[..., None])[..., 0]
+        mats[:, :, :, 3] = jw - offsets
+        joints = np.round(jw, 3).tolist()
         for mi, fi in enumerate(span):
-            jw, G = _fk_joints_world(
-                R_root[mi], R_body[mi], xy_refined[mi], j_rest, parents, sole_drop,
-                z_pelvis_override=float(z_pelvis_refined[mi]),
-            )
-            mats = np.zeros((22, 3, 4), dtype=np.float32)
-            for j in range(22):
-                mats[j, :, :3] = G[j, :3, :3].astype(np.float32)
-                mats[j, :, 3] = (G[j, :3, 3] - G[j, :3, :3] @ j_rest[j]).astype(np.float32)
-            frame_anim[fi].append((a_idx, mats))
+            frame_anim[fi].append((a_idx, mats[mi]))
             box = tr["obs"][fi]["box"] if fi in tr["obs"] else None
             frame_players[fi].append({"id": tr["id"], "team": tr["kit"], "label": tr["label"], "xy": [round(float(xy_refined[mi, 0]), 3), round(float(xy_refined[mi, 1]), 3)], "box": box})
-            j_dict = {nm: np.round(jw[ji], 3).tolist() for nm, ji in smplx_named.items()}
+            j_dict = {nm: joints[mi][ji] for nm, ji in smplx_named.items()}
             hd = round(float(math.atan2(R_root[mi, 1, 2], R_root[mi, 0, 2])), 3)
             role = "goalkeeper" if tr["kit"] == "gk" else ("referee" if tr["kit"] == "referee" else f"{tr['kit']}_player")
             default_action = "原始3D Mesh去噪平滑" if pose_src == "mesh_3d_so3_smooth" else "缺少 Mesh 时的兜底姿态"
@@ -1282,41 +1308,46 @@ def run_stage_reconstruct(
     reports = fitg_res["segment_reports"]
     flights = fallback_flights(plan_norm, reports, fps)
     flight_reviews = []
-    P_with = solve_dual_ref_ball(recs, cams, plan_norm, fps=fps, use_fitg=True, k1s=k1s,
-                                 fallback_ranges=flights, flight_reports=flight_reviews)
-    P_no = solve_dual_ref_ball(recs, cams, plan_norm, fps=fps, use_fitg=False, k1s=k1s)
+    # Both trajectories read the same detections. Tracking and pitch sampling depend
+    # on the calibrated input only. Export previews from the tracking decode.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        tracks = pool.submit(_track_actors, recs, cams, raw_dir, fps, frames_dir)
+        pitch = pool.submit(_build_pitch_mosaic, web_dir, raw_dir, recs, cams, k1s=k1s)
+        P_with = solve_dual_ref_ball(recs, cams, plan_norm, fps=fps, use_fitg=True, k1s=k1s,
+                                     fallback_ranges=flights, flight_reports=flight_reviews)
+        P_no = solve_dual_ref_ball(recs, cams, plan_norm, fps=fps, use_fitg=False, k1s=k1s)
 
-    ball_obs_status, hidden_ball = _classify_ball_observations(recs, plan_norm, fps)
-    depth_review, warnings = depth_diagnostics(frame_ids, ball_obs_status, P_with, P_no, reports, plan_norm, flights)
-    depth_review["contact_flight_review"] = flight_reviews
-    pose_balls = P_with.copy()
-    for i, fid in enumerate(frame_ids):
-        if fid in hidden_ball or fid in warnings:
-            pose_balls[i] = np.nan
+        ball_obs_status, hidden_ball = _classify_ball_observations(recs, plan_norm, fps)
+        depth_review, warnings = depth_diagnostics(frame_ids, ball_obs_status, P_with, P_no, reports, plan_norm, flights)
+        depth_review["contact_flight_review"] = flight_reviews
+        pose_balls = P_with.copy()
+        for i, fid in enumerate(frame_ids):
+            if fid in hidden_ball or fid in warnings:
+                pose_balls[i] = np.nan
 
-    # 3. Export compressed frames + PBR kits + pitch mosaic + grounded SMPL-X anim
-    for r in recs:
-        im = cv2.imread(str(raw_dir / r["image"]), cv2.IMREAD_COLOR)
-        cv2.imwrite(str(frames_dir / r["image"]), cv2.resize(im, (960, 540), interpolation=cv2.INTER_AREA), [int(cv2.IMWRITE_JPEG_QUALITY), 82])
-
-    build_ver = f"v{int(time.time())}"
-    for fn in ("smplx_pbr_mesh.bin", "style.css", "motion-renderer.js", "webgl-renderer.js", "app.js"):
-        dst = web_dir / fn
-        src_f = (WORKSPACE / "assets/appearance" / fn) if (fn.endswith(".bin") and (WORKSPACE / "assets/appearance" / fn).exists()) else (WEB_TEMPLATE_DIR / fn)
-        shutil.copy2(src_f, dst)
-        if fn in ("webgl-renderer.js", "app.js", "motion-renderer.js"):
-            txt = dst.read_text(encoding="utf-8").replace("issia3", build_ver)
-            dst.write_text(txt, encoding="utf-8")
-    _generate_pbr_kits(web_dir, plan_norm["kits"])
-    pitch_status = _build_pitch_mosaic(web_dir, raw_dir, recs, cams, k1s=k1s)
-    qa_pose_mesh_path = qa_dir / "qa_pose_mesh.jpg"
-    frame_players, actors_meta, pose_report, motion_frames = _build_players_pbr_anim(
-        web_dir, raw_dir, recs, cams, plan_norm["kits"], fps=fps,
-        ball_xyz_all=pose_balls,
-        pose_overrides=plan_norm.get("player_pose_overrides"),
-        qa_pose_mesh_path=qa_pose_mesh_path,
-        k1s=k1s,
-    )
+        # 3. Export PBR kits, pitch mosaic and grounded SMPL-X animation.
+        build_ver = f"v{int(time.time())}"
+        for fn in ("smplx_pbr_mesh.bin", "style.css", "motion-renderer.js", "webgl-renderer.js", "app.js"):
+            dst = web_dir / fn
+            src = WEB_TEMPLATE_DIR / fn
+            if fn.endswith(".bin") and (WORKSPACE / "assets/appearance" / fn).is_file():
+                src = WORKSPACE / "assets/appearance" / fn
+            shutil.copy2(src, dst)
+            if fn in ("webgl-renderer.js", "app.js", "motion-renderer.js"):
+                txt = dst.read_text(encoding="utf-8").replace("issia3", build_ver)
+                dst.write_text(txt, encoding="utf-8")
+        _generate_pbr_kits(web_dir, plan_norm["kits"])
+        valid_tracks = tracks.result()
+        qa_pose_mesh_path = qa_dir / "qa_pose_mesh.jpg"
+        frame_players, actors_meta, pose_report, motion_frames = _build_players_pbr_anim(
+            web_dir, raw_dir, recs, cams, plan_norm["kits"], fps=fps,
+            ball_xyz_all=pose_balls,
+            pose_overrides=plan_norm.get("player_pose_overrides"),
+            qa_pose_mesh_path=qa_pose_mesh_path,
+            valid_tracks=valid_tracks,
+            k1s=k1s,
+        )
+        pitch_status = pitch.result()
 
     # 4. Assemble data.json, trajectory.csv, tracks.csv, camera.json, scene.glb, and clean generic index.html
     frames_out = []
@@ -1589,20 +1620,21 @@ def main() -> None:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
 
     if args.fitg_check or args.reflection_reply:
-        result = run_fitg_from_plan(work_dir, plan, fps=args.fps)
-        plan = result["plan_norm"]
-        if args.reflection_reply:
-            recs = result["recs"]
-            reply = extract_json_object(args.reflection_reply.read_text(encoding="utf-8"))
-            revised = apply_reflection(plan, reply, result["segment_reports"],
-                                       frame_start=int(recs[0]["frame_id"]),
-                                       frame_end=int(recs[-1]["frame_id"]), fps=args.fps)
-            if revised != plan:
-                (work_dir / "vlm_plan_before_review.json").write_text(
-                    json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
-                plan = revised
-                (work_dir / "vlm_plan.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
-                result = run_fitg_from_plan(work_dir, plan, fps=args.fps)
+        with timed(work_dir, "fitg_check"):
+            result = run_fitg_from_plan(work_dir, plan, fps=args.fps)
+            plan = result["plan_norm"]
+            if args.reflection_reply:
+                recs = result["recs"]
+                reply = extract_json_object(args.reflection_reply.read_text(encoding="utf-8"))
+                revised = apply_reflection(plan, reply, result["segment_reports"],
+                                           frame_start=int(recs[0]["frame_id"]),
+                                           frame_end=int(recs[-1]["frame_id"]), fps=args.fps)
+                if revised != plan:
+                    (work_dir / "vlm_plan_before_review.json").write_text(
+                        json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+                    plan = revised
+                    (work_dir / "vlm_plan.json").write_text(json.dumps(plan, indent=2, ensure_ascii=False), encoding="utf-8")
+                    result = run_fitg_from_plan(work_dir, plan, fps=args.fps)
         if args.fitg_check:
             payload = {key: result[key] for key in ("needs_reflection", "segment_reports", "stats")}
             payload["fallback_flights"] = fallback_flights(plan, result["segment_reports"], args.fps)
@@ -1611,16 +1643,17 @@ def main() -> None:
             print(text)
             return
 
-    out = run_stage_reconstruct(
-        work_dir=work_dir,
-        run_fitg=not args.reflection_reply,
-        precomputed_fitg_reports=result["segment_reports"] if args.reflection_reply else None,
-        plan=plan,
-        fps=args.fps,
-        export_glb=not args.no_glb,
-        export_offline_html=args.export_offline_html,
-        render_videos=args.render_videos,
-    )
+    with timed(work_dir, "initial_build"):
+        out = run_stage_reconstruct(
+            work_dir=work_dir,
+            run_fitg=not args.reflection_reply,
+            precomputed_fitg_reports=result["segment_reports"] if args.reflection_reply else None,
+            plan=plan,
+            fps=args.fps,
+            export_glb=not args.no_glb,
+            export_offline_html=args.export_offline_html,
+            render_videos=args.render_videos,
+        )
     print(json.dumps(out, indent=2, ensure_ascii=False))
 
 

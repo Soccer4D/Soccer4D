@@ -143,3 +143,13 @@ def test_crowd_ball_recovery_skips_non_airborne_ground_occlusion(tmp_path):
     summary = recover_airborne_ball_gaps(raw_dir, recs, fps=fps, json_paths=json_paths)
     assert summary["n_gaps_probed"] == 0
     assert summary["n_frames_recovered"] == 0
+
+
+def test_parallel_recovery_preserves_measurements(tmp_path):
+    raw_dir, recs, paths, _, fps, _ = _make_panning_clip(tmp_path)
+    parallel = [json.loads(path.read_text()) for path in paths]
+    serial_report = recover_airborne_ball_gaps(raw_dir, recs, fps=fps, json_paths=paths)
+    parallel_report = recover_airborne_ball_gaps(raw_dir, parallel, fps=fps, json_paths=paths, workers=4)
+    assert serial_report["n_frames_recovered"] > 0
+    assert serial_report["gaps"] == parallel_report["gaps"]
+    assert parallel == recs

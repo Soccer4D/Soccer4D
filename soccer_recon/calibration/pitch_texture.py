@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -66,8 +68,10 @@ def _temporal_median(samples, count):
     result = np.zeros((h, w, 3), np.float32)
     if not samples:
         return result
-    # Sort one strip at a time to bound scratch memory on full-size pitch maps.
-    for y in range(0, h, 64):
+
+    # Disjoint strips can be reduced independently. Cap parallel scratch buffers
+    # (about 20 MB each at full resolution) and retain all sampled views.
+    def reduce_strip(y):
         rows = slice(y, y + 64)
         n = count[rows].astype(np.int32)
         data = np.stack([s[rows] for s in samples], axis=-1)
@@ -76,6 +80,14 @@ def _temporal_median(samples, count):
         a = np.take_along_axis(data, lo[..., None, None], axis=-1)[..., 0]
         b = np.take_along_axis(data, hi[..., None, None], axis=-1)[..., 0]
         result[rows] = (a.astype(np.float32) + b) * 0.5
+
+    rows = range(0, h, 64)
+    if count.size < 500_000 or len(samples) < 4:
+        for y in rows:
+            reduce_strip(y)
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+            list(pool.map(reduce_strip, rows))
     result[count == 0] = 0
     return result
 
@@ -154,13 +166,21 @@ def build_pitch_mosaic(out_dir, raw_dir, recs, cams, k1s=None):
             continue
         covered |= inside
         mask = _grass_mask(image, record, u, v, inside)
-        accepted = inside & (cv2.remap(mask, u, v, cv2.INTER_LINEAR) == 255)
+        # Preserve the full-pitch sampling lattice above. Only remap the window
+        # capable of contributing colour to the mosaic.
+        ys = np.flatnonzero(inside.any(axis=1))
+        xs = np.flatnonzero(inside.any(axis=0))
+        region = np.s_[ys[0] : ys[-1] + 1, xs[0] : xs[-1] + 1]
+        u, v = u[region], v[region]
+        accepted = inside[region] & (cv2.remap(mask, u, v, cv2.INTER_LINEAR) == 255)
         if not accepted.any():
             continue
-        colour = cv2.remap(image, u, v, cv2.INTER_LINEAR)
-        colour[~accepted] = 255
+        colour = np.full((*pitch.shape, 3), 255, np.uint8)
+        warped = cv2.remap(image, u, v, cv2.INTER_LINEAR)
+        warped[~accepted] = 255
+        colour[region] = warped
         samples.append(colour)
-        count += accepted
+        count[region] += accepted
 
     warped = _temporal_median(samples, count)
     valid = (count > 0) & ~_markings(count.shape)

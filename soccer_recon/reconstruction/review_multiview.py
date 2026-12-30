@@ -148,7 +148,11 @@ def _plan(web, keys):
     return list(by_key.values())
 
 
-def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]:
+def _view_paths(output, fid, sid):
+    return {view: output / f"{fid}_{quote(sid, safe='')}_{view}.jpg" for view in _VIEWS}
+
+
+def render_multiview(replay: Path, output: Path, jobs: list[dict], *, _stream=False) -> list[dict]:
     """Return 164×164 side and rear JPEG paths in request order.
 
     Each job specifies the original track id and absolute frame_id. The replay
@@ -164,9 +168,11 @@ def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]
     web = _web(Path(replay)).resolve()
     plan = _plan(web, set(keys))
     output = Path(output)
-    output.mkdir(parents=True, exist_ok=True)
+    # Streaming writes atomically to an exclusive scratch directory. Public
+    # captures instead stage the entire batch before replacing prior results.
+    output.mkdir(parents=True, exist_ok=not _stream)
     node, env = _playwright()
-    files = {}
+    files = {key: _view_paths(output, *key) for key in keys}
     script = str(Path(__file__).with_suffix(".cjs"))
     workers = _webgl_workers(len(plan))
     with tempfile.TemporaryDirectory(dir=output) as temp:
@@ -182,6 +188,11 @@ def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]
                 "jobs": shard_plan,
                 "views": _VIEWS,
             }
+            if _stream:
+                request["output"] = str(output.resolve())
+                request["names"] = [
+                    {k: p.name for k, p in files[job["frame_id"], job["id"]].items()} for job in shard_plan
+                ]
             process = subprocess.run(
                 [node, script],
                 input=json.dumps(request, allow_nan=False),
@@ -198,25 +209,23 @@ def render_multiview(replay: Path, output: Path, jobs: list[dict]) -> list[dict]
         if workers <= 1:
             shard_outputs = [_run_shard(0, plan)]
         else:
-            step = math.ceil(len(plan) / workers)
-            shards = [plan[i : i + step] for i in range(0, len(plan), step)]
+            # Balance crowded and empty views and finish earlier windows first.
+            plan.sort(key=lambda job: (job["frame_id"], job["id"]))
+            shards = [plan[i::workers] for i in range(workers)]
             with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-                shard_outputs = [
-                    f.result() for f in [pool.submit(_run_shard, k, s) for k, s in enumerate(shards)]
-                ]
+                shard_outputs = [f.result() for f in [pool.submit(_run_shard, k, s) for k, s in enumerate(shards)]]
 
         staged = {}
         to_check = []
         for shard_rows in shard_outputs:
             for i, (shard_dir, job) in enumerate(shard_rows):
                 fid, sid = job["frame_id"], job["id"]
-                files[fid, sid] = {}
                 for view in _VIEWS:
-                    src = shard_dir / f"{i}_{view}.jpg"
-                    dest = output / f"{fid}_{quote(sid, safe='')}_{view}.jpg"
+                    dest = files[fid, sid][view]
+                    src = dest if _stream else shard_dir / f"{i}_{view}.jpg"
                     to_check.append((src, view, sid, fid))
-                    staged[src] = dest
-                    files[fid, sid][view] = dest
+                    if not _stream:
+                        staged[src] = dest
 
         def _verify(item):
             src, view, sid, fid = item

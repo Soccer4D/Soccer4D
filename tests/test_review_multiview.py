@@ -162,3 +162,33 @@ class ReviewMultiviewTest(TestCase):
         ):
             review.render_multiview(self.web, self.root, [{"frame_id": 201, "id": "p2"}])
         self.assertEqual(stale.read_bytes(), b"previous")
+
+    def test_streaming_only_uses_a_fresh_directory_and_orders_shards_by_frame(self):
+        self._fixture()
+        jobs = [
+            {"frame_id": t, "id": actor}
+            for t in (203, 202, 201)
+            for actor in ("p2", "p1")
+        ]
+        out = self.root / "private"
+
+        def capture(command, **kwargs):
+            request = json.loads(kwargs["input"])
+            self.assertEqual([j["frame_id"] for j in request["jobs"]], [201, 202, 203])
+            for job, names in zip(request["jobs"], request["names"], strict=True):
+                for angle in ("side", "rear"):
+                    path = Path(request["output"]) / names[angle]
+                    self.assertEqual(path, out / f"{job['frame_id']}_{job['id']}_{angle}.jpg")
+                    self.assertTrue(cv2.imwrite(str(path), np.full((164, 164, 3), 125, np.uint8)))
+            return SimpleNamespace(returncode=0)
+
+        with (
+            patch.object(review, "_playwright", return_value=("node", {})),
+            patch.object(review, "_webgl_workers", return_value=2),
+            patch.object(review.subprocess, "run", side_effect=capture) as process,
+        ):
+            rows = review.render_multiview(self.web, out, jobs, _stream=True)
+            self.assertEqual([{k: row[k] for k in ("frame_id", "id")} for row in rows], jobs)
+            with self.assertRaises(FileExistsError):
+                review.render_multiview(self.web, out, jobs, _stream=True)
+            self.assertEqual(process.call_count, 2)

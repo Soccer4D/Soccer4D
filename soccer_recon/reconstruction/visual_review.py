@@ -25,7 +25,7 @@ from scipy.spatial.transform import Rotation, RotationSpline
 from .player_pose_engine import load_canonical_smplx_rig
 from .pose2d_ik import _so3_exp_torch
 from .review_posture import guard_torso, torso_loss
-from .review_stride import build_stride_loss, leg_clearance_loss, motion_segments
+from .review_stride import build_stride_loss, leg_clearance_constants, leg_clearance_loss, motion_segments
 
 JOINTS = [
     "pelvis",
@@ -103,6 +103,10 @@ def prepare(base, work):
         idx += len(f["players"])
     assert idx == total
 
+    rotvec = np.empty((total, 22, 3))
+    transl = np.empty((total, 3))
+    intrinsics = np.empty((len(frames), 3, 3))
+
     def _prepare_frame(args):
         i, f, start_k = args
         path = base / "raw_jsons" / Path(f["image"]).name
@@ -119,9 +123,10 @@ def prepare(base, work):
         K = (orig.get("camera") or {}).get("K")
         if K is None:
             K = [[max(width, height), 0, width / 2], [0, max(width, height), height / 2], [0, 0, 1]]
-        K = np.asarray(K)
-        camera = np.asarray(f["camera"]["R"])
-        samples = []
+        intrinsics[i] = K
+        indices = []
+        corners = []
+        colours = []
         for offset_p, person in enumerate(f["players"]):
             k = start_k + offset_p
             ix[k] = i
@@ -130,18 +135,8 @@ def prepare(base, work):
             if box is None or tuple(box) not in det:
                 continue
             native = det[tuple(box)]
-            rot = Rotation.from_rotvec(np.array(native["rotvec"]).reshape(-1, 3)[:22]).as_matrix()
-            rel = rot.copy()
-            rel[0] = camera.T @ rot[0]
-            relative[k] = rel
-            pos = np.zeros((22, 3))
-            pos[0] = native["transl_cam"]
-            for j in range(1, 22):
-                p = parents[j]
-                pos[j] = pos[p] + rot[p] @ (rest[j] - rest[p])
-                rot[j] = rot[p] @ rot[j]
-            q = pos @ K.T
-            geom[k] = q[:, :2] / q[:, 2:]
+            rotvec[k] = np.asarray(native["rotvec"]).reshape(-1, 3)[:22]
+            transl[k] = native["transl_cam"]
             valid[k] = True
             x, y, r, b = box
             size = max(b - y, r - x) * 1.24
@@ -149,15 +144,23 @@ def prepare(base, work):
             scale = (grid - 1) / size
             crops[k] = [cx, cy, size]
             aff = np.array([[scale, 0, scale * (size / 2 - cx)], [0, scale, scale * (size / 2 - cy)]])
-            crop = cv2.warpAffine(im, aff, (grid, grid), borderMode=cv2.BORDER_REPLICATE)
-            # Within the local crop the playing surface is the dominant chromatic background.
-            green = crop[:, :, 1].astype(float) - np.maximum(crop[:, :, 0], crop[:, :, 2])
-            grass = max(10.0, np.percentile(green, 78))
-            mask = (green < 0.44 * grass).astype(np.uint8)
+            colours.append(cv2.warpAffine(im, aff, (grid, grid), borderMode=cv2.BORDER_REPLICATE))
+            indices.append(k)
+            corners.append((scale, r - x, b - y, cx, cy))
+
+        if not colours:
+            return []
+        # Percentiles are per actor. Keep all pixels and the same linear interpolation.
+        colour = np.asarray(colours)
+        green = colour[..., 1].astype(float) - np.maximum(colour[..., 0], colour[..., 2])
+        grass = np.maximum(10.0, np.percentile(green, 78, axis=(1, 2), keepdims=True))
+        masks = (green < 0.44 * grass).astype(np.uint8)
+        samples = []
+        for k, (scale, width, height, cx, cy), mask in zip(indices, corners, masks):
             mask = cv2.medianBlur(mask, 3)
             coords = np.stack(np.nonzero(mask)[::-1], axis=1)
             coords = (coords - (grid - 1) / 2) / scale
-            coords = coords[(abs(coords[:, 0]) < (r - x) / 2) & (abs(coords[:, 1]) < (b - y) / 2)]
+            coords = coords[(abs(coords[:, 0]) < width / 2) & (abs(coords[:, 1]) < height / 2)]
             if len(coords):
                 distance = cv2.distanceTransform(1 - mask, cv2.DIST_L2, 5)
                 dt[k] = np.minimum(cv2.GaussianBlur(distance, (5, 5), 0.95) * 8, 255).astype(np.uint8)
@@ -175,6 +178,21 @@ def prepare(base, work):
     for frame_samples in all_samples:
         for k, coords, cx, cy in frame_samples:
             pixels[k] = coords[rng.integers(len(coords), size=len(pixels[k]))] + [cx, cy]
+    # Batch the native rotations for each joint. Measurement rows keep their
+    # original order so that the seeded foreground samples never depend on a worker.
+    if valid.any():
+        rows = ix[valid]
+        rot = Rotation.from_rotvec(rotvec[valid].reshape(-1, 3)).as_matrix().reshape(-1, 22, 3, 3)
+        relative[valid] = rot
+        cameras = np.asarray([f["camera"]["R"] for f in frames])
+        relative[valid, 0] = cameras[rows].swapaxes(-1, -2) @ rot[:, 0]
+        pos = np.empty((len(rows), 22, 3))
+        pos[:, 0] = transl[valid]
+        for j, p in enumerate(parents[1:], 1):
+            pos[:, j] = pos[:, p] + rot[:, p] @ (rest[j] - rest[p])
+            rot[:, j] = rot[:, p] @ rot[:, j]
+        q = pos @ intrinsics[rows].swapaxes(-1, -2)
+        geom[valid] = q[:, :, :2] / q[:, :, 2:]
     np.savez(
         work / "measurements.npz",
         native=relative,
@@ -625,25 +643,33 @@ def fit(base, folder, device, steps):
     def accel(x, p, i, n):
         return x[p] + x[n] - 2 * x[i]
 
+    # Avoid host-to-device copies and synchronization inside the optimizer.
+    clearance = leg_clearance_constants(ro)
+    knees = ints([4, 5])
+    initial_knees = seed[:, knees, :, 0]
+    gravity = t([0, 0, -9.81 / fps**2])
+    pose_scale = (size * 0.045).clamp_min(2.8)[:, None]
+    pose_weights = (valid[:, None] * trust * bw)[:, :, None]
+    native_scale = sig.square() * 4
+    previous_scale = sig.square() * 2.8
+    observation_weights = (measured * (1.0 + hand))[:, None]
+
     for it in range(steps):
         opt.zero_grad(set_to_none=True)
         local, g, j, pr, ball, pix = evaluate()
         # Pelvis, rotations, and ball centres are all free variables.
-        pose = (
-            mag((pr - target) / (size * 0.045).clamp_min(2.8)[:, None])
-            * (valid[:, None] * trust * bw)[:, :, None]
-        ).sum()
+        pose = (mag((pr - target) / pose_scale) * pose_weights).sum()
         skin = outline(pr, it % 2 == 0)
         if limits is not None:
             skin = skin + _silhouette_loss(j, g, player_cam, limits)
-        rot = ((local - native).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 4)).sum()
+        rot = ((local - native).square().sum((-2, -1)) * mobility[:, None] / native_scale).sum()
         rot += (
-            (local - prev_prior).square().sum((-2, -1)) * mobility[:, None] / (sig.square() * 2.8)
+            (local - prev_prior).square().sum((-2, -1)) * mobility[:, None] / previous_scale
         ).sum()
         spatial = (shift / 0.28).square().sum() + (
-            (local[:, [4, 5], :, 0] - seed[:, [4, 5], :, 0]) / 0.15
+            (local[:, knees, :, 0] - initial_knees) / 0.15
         ).square().sum()
-        spatial = spatial + leg_clearance_loss(j) + torso_loss(g)
+        spatial = spatial + leg_clearance_loss(j, clearance) + torso_loss(g)
         support = j[:, :, 2] - ground
         floor = (support.amin(-1).clamp_max(0) / 0.009).square().sum() + (
             support.amin(-1).clamp_min(0) * (1 - stride_mask) / 0.050
@@ -661,7 +687,7 @@ def fit(base, folder, device, steps):
         vec = F.normalize(j[oi, 0] - C[ob], dim=-1)
         depth = ((j[oi, 0] - ball[ob]) * vec).sum(1) * sign
         order = ((0.22 - depth).relu() / 0.038).square().sum()
-        err = mag((pix - obs) / 1.35) * (measured * (1.0 + hand))[:, None]
+        err = mag((pix - obs) / 1.35) * observation_weights
         reproj = err.sum() * 2.8
         ballreg = (ball_step / 1.05).square().sum() + (
             (ball_step[:, 2] / 0.23).square() * height_weight
@@ -669,7 +695,7 @@ def fit(base, folder, device, steps):
         ballreg += ((ball[:, 2] - 0.11).clamp_max(0) / 0.004).square().sum()
         ballreg += ((ball[bounce, 2] - 0.11) / 0.012).square().sum()
         acc = accel(ball, ball_prev, ball_mid, ball_next)
-        dyn = ((acc - acc.new_tensor([0, 0, -9.81 / fps**2])) / (0.014 * (50 / fps) ** 1.5)).square().sum()
+        dyn = ((acc - gravity) / (0.014 * (50 / fps) ** 1.5)).square().sum()
         loss = (
             pose
             + skin
@@ -932,11 +958,17 @@ def prepare_assets(base, folder):
         for p in (base / "web").glob(pattern):
             alt = folder / "team" / p.name
             shutil.copyfile(alt if alt.exists() else p, web / p.name)
-    for p in (base / "web/frames").glob("*.jpg"):
-        out = web / "frames" / p.name
+
+    frames = web / "frames"
+    frames.mkdir(exist_ok=True)
+
+    def copy_frame(p):
+        out = frames / p.name
         if not out.exists() or out.stat().st_size != p.stat().st_size:
-            out.parent.mkdir(exist_ok=True)
             shutil.copyfile(p, out)
+
+    with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)) as pool:
+        list(pool.map(copy_frame, (base / "web/frames").glob("*.jpg")))
 
 
 def export(
@@ -976,7 +1008,7 @@ def export(
                     raise ValueError(f"Unsupported kit {key}")
                 basic = "gk" if key.startswith("gk_") else key
                 kits[key] = {**kits[basic], **spec}
-                _generate_pbr_kits(Path(tmp), {**kits, basic: kits[key]})
+                _generate_pbr_kits(Path(tmp), {basic: kits[key]}, only=basic)
                 shutil.copyfile(Path(tmp) / f"kit_{basic}.png", web / f"kit_{key}.png")
     meta, frames = data["meta"], data["frames"]
     # Pre-gait bundles used only the reviewed cuts. Preserve those frozen exports.

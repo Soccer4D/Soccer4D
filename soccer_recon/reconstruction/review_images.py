@@ -15,8 +15,8 @@ import os
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import cv2
@@ -105,8 +105,7 @@ def capture_frames(replay: Path, output: Path, ids: Sequence[int]):
     if workers <= 1:
         _run(id_list)
         return
-    step = math.ceil(len(id_list) / workers)
-    shards = [id_list[i : i + step] for i in range(0, len(id_list), step)]
+    shards = [id_list[i::workers] for i in range(workers)]
     with ThreadPoolExecutor(max_workers=len(shards)) as pool:
         for fut in [pool.submit(_run, shard) for shard in shards]:
             fut.result()
@@ -549,6 +548,7 @@ def _pack_window(
     sequence,
     directions,
     focus,
+    gait_tiles=None,
 ):
     folder = output / f"window_{window_id:04d}"
     folder.mkdir(parents=True, exist_ok=True)
@@ -557,6 +557,7 @@ def _pack_window(
     rows, poses = [], []
     sequence_rows, page, extra_images = [], [], []
     sizes = {}
+    gait_sizes = {}
 
     def flush_page():
         number = len(extra_images) + 1
@@ -616,6 +617,15 @@ def _pack_window(
             )
             page.append(tile)
             sequence_rows.append(row)
+            sid = _source_id(p)
+            if gait_tiles is not None and (fid, sid) in gait_tiles:
+                # The gait strip has its own sequence (including gaps and labels).
+                # Build it while both full-resolution JPEGs are already decoded.
+                actor = next(a for a in motion[fid] if _source_id(a) == sid)
+                strip, _ = _sequence_tile(
+                    source, rendered, frame, actor, actor.get("team", ""), {}, gait_sizes
+                )
+                gait_tiles[fid, sid] = strip[:, :501]
             if len(page) == 30:
                 flush_page()
         if fid not in samples:
@@ -775,7 +785,7 @@ def _gait_jobs(windows, frames, motion, focus, report, fps, actors):
     return [{"frame_id": t, "id": name} for t, name in sorted(jobs)]
 
 
-def _gait_pages(pack, views, cache, base, frames, motion, report):
+def _gait_pages(pack, views, cache, base, frames, motion, report, gait_tiles=None):
     """Keep all five images on one row and reuse the actual original-camera capture."""
     brief = pack["brief"]
     ids = set(pack["frame_ids"])
@@ -818,12 +828,15 @@ def _gait_pages(pack, views, cache, base, frames, motion, report):
         path = directory / f"gait_sequence_{i // 20 + 1:02d}.jpg"
         tiles = []
         for name, t in rows[i : i + 20]:
-            p = next(p for p in motion[t] if _source_id(p) == name)
-            frame = frames[t]
-            source = cv2.imread(str(base / "raw_jsons" / Path(frame["image"]).name))
-            original = cv2.imread(str(cache / f"{t}.jpg"))
-            tile, _ = _sequence_tile(source, original, frame, p, p.get("team", ""), {}, sizes)
-            cells = [tile[:, :501]]
+            if gait_tiles is None:
+                p = next(p for p in motion[t] if _source_id(p) == name)
+                frame = frames[t]
+                source = cv2.imread(str(base / "raw_jsons" / Path(frame["image"]).name))
+                original = cv2.imread(str(cache / f"{t}.jpg"))
+                tile, _ = _sequence_tile(source, original, frame, p, p.get("team", ""), {}, sizes)
+                cells = [tile[:, :501]]
+            else:
+                cells = [gait_tiles[t, name]]
             for angle in ("side", "rear"):
                 view = cv2.imread(str(views[t, name][angle]))
                 if view is None or view.shape[:2] != (164, 164):
@@ -849,6 +862,7 @@ def make_review_pack(
     dense: bool = False,
     gait: dict | None = None,
     focus: Mapping[int, Sequence[str]] | None = None,
+    on_window: Callable[[dict], None] | None = None,
 ) -> list[dict]:
     """Review the initial or revised replay against the *initial* source JPEGs.
 
@@ -857,6 +871,8 @@ def make_review_pack(
     Dense mode adds full-body, joint and head comparisons for every frame with
     a visible track. focus lists mandatory initial IDs for individual frames.
     Pass a gait report to add side and rear views and populate its coverage.
+    If provided, on_window runs on a worker thread after its entire window
+    is written. Callbacks can overlap. Return order always follows source time.
     """
     base, replay, output = map(Path, (base, replay, output))
     web = _web(replay)
@@ -912,74 +928,86 @@ def make_review_pack(
         cache = Path(temp)
         captures = {fid for group in samples for fid in group}
         captures.update(sequence or {})
-        views = None
+        views = {}
         if gait is not None:
-            from .review_multiview import render_multiview
+            from .review_multiview import _view_paths, render_multiview
 
             shown = {(fid, _source_id(p)) for fid, plist in (sequence or {}).items() for p in plist}
             jobs = [row for row in jobs if (row["frame_id"], row["id"]) in shown]
-            if jobs and len(captures) >= 16:
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    fut_cap = pool.submit(capture_frames, replay, cache, sorted(captures))
-                    fut_mv = pool.submit(render_multiview, replay, cache / "views", jobs)
-                    fut_cap.result()
-                    views = {(r["frame_id"], r["id"]): r for r in fut_mv.result()}
-            else:
-                capture_frames(replay, cache, sorted(captures))
-                views = {(r["frame_id"], r["id"]): r for r in render_multiview(replay, cache / "views", jobs)}
-        else:
-            capture_frames(replay, cache, sorted(captures))
-
-        def _build_win(args):
-            i, ids, group = args
-            return _pack_window(
-                base,
-                output,
-                cache,
-                i,
-                ids,
-                group,
-                frames,
-                motion,
-                kits,
-                fps,
-                contacts,
-                plan.get("bounce_frames", []),
-                actor_ids,
-                turf_edges,
-                sequence,
-                directions,
-                focus,
-            )
-
-        win_args = [(i, ids, group) for i, (ids, group) in enumerate(zip(windows, samples), 1)]
-        if len(win_args) > 1:
-            with ThreadPoolExecutor(max_workers=min(8, len(win_args))) as pool:
-                packs = list(pool.map(_build_win, win_args))
-        else:
-            packs = [_build_win(a) for a in win_args]
-
-        if gait is not None:
-            if set(views) != {(r["frame_id"], r["id"]) for r in jobs}:
-                raise ValueError("Missing a requested multiview comparison")
+            views = {
+                (row["frame_id"], row["id"]): _view_paths(cache / "views", row["frame_id"], row["id"])
+                for row in jobs
+            }
             missing = [list(k) for k in sorted(requested - views.keys())]
 
-            def _build_gait(pack):
-                _gait_pages(pack, views, cache, base, frames, motion, gait)
-                gaps = [k for k in missing if k[0] in pack["frame_ids"]]
+        def _build_win(i):
+            ids = windows[i]
+            in_window = set(ids)
+            tiles = {key: None for key in views if key[0] in in_window}
+            pack = _pack_window(
+                base, output, cache, i + 1, ids, samples[i], frames, motion, kits, fps, contacts,
+                plan.get("bounce_frames", []), actor_ids, turf_edges, sequence, directions, focus,
+                gait_tiles=tiles,
+            )
+            if gait is not None:
+                _gait_pages(pack, views, cache, base, frames, motion, gait, gait_tiles=tiles)
+                gaps = [k for k in missing if k[0] in in_window]
                 if gaps:
                     pack["brief"]["unshown_gait"] = gaps
                 path = pack["images"][0].parent / "brief.json"
                 path.write_text(
                     json.dumps(pack["brief"], ensure_ascii=False, allow_nan=False), encoding="utf-8"
                 )
+            if on_window is not None:
+                on_window(pack)
+            return pack
 
-            if len(packs) > 1:
-                with ThreadPoolExecutor(max_workers=min(8, len(packs))) as pool:
-                    list(pool.map(_build_gait, packs))
-            else:
-                for pack in packs:
-                    _build_gait(pack)
+        # A private scratch directory and atomic JPEG publication let us start
+        # a window while other frames are being drawn. Do not publish a round
+        # until both browser batches and all page validators have succeeded.
+        stream = len(windows) > 1 and len(captures) >= 64
+        with ThreadPoolExecutor(max_workers=2) as rendering, ThreadPoolExecutor(
+            max_workers=min(8, len(windows))
+        ) as pages:
+            original = rendering.submit(capture_frames, replay, cache, sorted(captures))
+            pending = {original}
+            if gait is not None:
+                options = {"_stream": True} if stream and jobs else {}
+                alternate = rendering.submit(render_multiview, replay, cache / "views", jobs, **options)
+                pending.add(alternate)
+
+            running = {}
+            if stream:
+                by_frame = {fid: [cache / f"{fid}.jpg"] for fid in captures}
+                for (fid, _), paths in views.items():
+                    by_frame[fid].extend(paths.values())
+                waiting = {
+                    i: [p for fid in ids for p in by_frame.get(fid, ())]
+                    for i, ids in enumerate(windows)
+                }
+                while waiting and pending:
+                    done, pending = wait(pending, timeout=0.15, return_when=FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                    for i, files in list(waiting.items()):
+                        while files and files[-1].is_file():
+                            files.pop()
+                        if not files:
+                            running[i] = pages.submit(_build_win, i)
+                            del waiting[i]
+            original.result()
+            if gait is not None:
+                actual = {(row["frame_id"], row["id"]): row for row in alternate.result()}
+                if actual.keys() != views.keys():
+                    raise ValueError("Missing a requested multiview comparison")
+                if not stream:
+                    views = actual
+            for i in range(len(windows)):
+                if i not in running:
+                    running[i] = pages.submit(_build_win, i)
+            packs = [running[i].result() for i in range(len(windows))]
+
+        if gait is not None:
             alerts = gait.get("alerts", ())
             gait["coverage"] = {
                 "requested_actors": sorted(actors),

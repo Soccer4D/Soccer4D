@@ -16,9 +16,10 @@ The [Chat reconstruction example](GUIDE.md#chat-reconstruction) uses frames 0–
 
 ```bash
 python scripts/visual_review.py \
-  --review-base outputs/chat_clip --work-dir outputs/chat_clip_reviewed \
-  --review-window 60 --review-rounds 2 --review-steps 260
+  --review-base outputs/chat_clip --work-dir outputs/chat_clip_reviewed
 ```
+
+To overlap capture with Chat, run the command in the background with `--wait-for-replies 1200`. When a window has a `ready.json` file, the agent can inspect its prompts and all images in the listed order. Write each answer to a temporary file in the same directory, then rename it to `reply.json`. The runner waits up to 1,200 seconds per batch and continues when all replies arrive. After a timeout, resume using the same settings. Keep only one runner per output directory.
 
 If `outputs/chat_clip_reviewed/review_requests/pending.json` exists, the runner is waiting for the agent. Follow [step 5 of the workspace Skill](../.agents/skills/soccer-3d-reconstruction/SKILL.md#5-compare-the-replay-to-the-source-and-refine-it) for each pending window.
 
@@ -28,18 +29,22 @@ If `outputs/chat_clip_reviewed/review_requests/pending.json` exists, the runner 
 
 ## Resume an interrupted API review
 
-[Configure the vision model](GUIDE.md#configure-a-vision-model) first. Use the following command only if the [API reconstruction example](GUIDE.md#run-an-api-reconstruction) already created `outputs/clip/initial/` and reached visual review. For a new run, use the example with `--video` and `--visual-review`. The selected service receives images and may charge for requests.
+[Configure the vision model](GUIDE.md#configure-a-vision-model) first. Use the following command only if the [API reconstruction example](GUIDE.md#run-an-api-reconstruction) already created `outputs/clip/initial/` and reached visual review. For a new run, use the example with `--video`. Visual review is enabled by default. The selected service receives images and may charge for requests.
 
 ```bash
-python scripts/api_reconstruct.py \
-  --config configs/vlm_api_config.yaml --model-name example \
-  --review-base outputs/clip/initial --work-dir outputs/clip \
-  --review-window 60 --review-rounds 2 --review-steps 260
+python scripts/api_reconstruct.py --review-base outputs/clip/initial --work-dir outputs/clip
 ```
 
 Omit `--video`, `--images-dir` and `--raw-dir` when resuming. Reuse the original model profile, window size, round count, fitting steps and export options. If you have a standalone initial reconstruction, point `--review-base` to it and choose a new `--work-dir`. A locked result directory cannot serve as the output of a new run.
 
 The checkpoint in `review_requests/config.json` records the inputs, settings, `review_actors` and `pose_review_version`. Repeat any `--review-actor` flags used on the original run. Use a fresh directory if the tracks, settings, review protocol or prompts have changed. Keep earlier replies with the run that produced them.
+
+### Choose a correction limit
+
+Both entry points check player identity, head direction, left and right limbs, support feet, ball position, contacts and occlusion together. Each correction combines the observations from all windows in one fit.
+
+- With `--review-rounds 1`, the next inspection of the updated render is read-only. Remaining errors and uncertainties stay in the audit.
+- With `--review-rounds 2` (default), the next inspection can supply additional evidence. A second fit runs only if the fitting inputs changed. Adding general notes alone leaves the fit unchanged. If a second fit runs, a final read-only inspection checks its result.
 
 ### Estimate API usage
 
@@ -66,7 +71,7 @@ The runner selects a player for each frame where possible. It can show several p
 
 ### Review walking, running and ball contact
 
-For continuous comparisons of specific players, add `--review-actor p7 --review-actor p12` to either entry point when starting a visual review. Replace the example IDs with the original tracks from the initial `web/data.json`. After an identity link, use `sourceId` to find the original track. Jersey numbers and playback IDs can differ from those IDs. Without explicit tracks the runner selects up to two short sequences per window plus priority alert peaks. Both modes revisit previous gait edits.
+For continuous comparisons of specific players, add `--review-actor p7,p12` to either entry point when starting a visual review. Replace the example IDs with the original tracks from the initial `web/data.json`. After an identity link, use `sourceId` to find the original track. Jersey numbers and playback IDs can differ from those IDs. Without explicit tracks the runner selects up to two short sequences per window plus priority alert peaks. Both modes revisit previous gait edits.
 
 Read `gait_sequence_01.jpg` and subsequent pages left to right, then top to bottom. Each page holds up to 20 groups of five panels. Each group compares one player in one frame. Only the original footage provides independent evidence. Both additional camera views show the fitted model.
 

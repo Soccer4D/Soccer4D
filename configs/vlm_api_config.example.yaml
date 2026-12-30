@@ -1,12 +1,14 @@
-# Copy to configs/vlm_api_config.yaml. Keep credentials outside the repository.
+# Copy to configs/vlm_api_config.yaml and set OPENAI_API_KEY in the environment.
+# Choose a vision model. For a compatible provider, change both model and base_url.
 default_model: example
 models:
   example:
     provider: openai
-    model: gpt-5
-    base_url: "https://api.openai.com/v1"
+    model: gpt-4.1
+    base_url: https://api.openai.com/v1
     api_key: "${OPENAI_API_KEY}"
-    timeout_s: 120
+    max_tokens: 8192
+    timeout_s: 300
   mock:
     provider: mock
     model: mock

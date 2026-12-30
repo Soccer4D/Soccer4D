@@ -23,7 +23,8 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -270,6 +271,7 @@ def _recover_single_gap(
     obs_h: Dict[int, float],
     fps: float,
     img_wh: Tuple[int, int],
+    workers: int = 1,
 ) -> Tuple[Dict[int, Dict[str, Any]], Dict[str, Any]]:
     """Attempt ballistic + homography-registered motion recovery on one candidate gap."""
     f0, f1 = int(cand["f0"]), int(cand["f1"])
@@ -387,37 +389,39 @@ def _recover_single_gap(
     if not (raw_dir / recs[fid_to_i[gap_ids[in_frame_ks[0]]]]["image"]).is_file():
         return reject("missing_source_images")
 
-    img_cache: OrderedDict[int, Tuple[np.ndarray, np.ndarray]] = OrderedDict()
-
+    # Each measurement only reads a few neighboring images. Keep the arrays
+    # shared and bounded, and collect observations in time order before each fit.
+    @lru_cache(maxsize=16 + 2 * workers)
     def get_im_gray(fid: int) -> Optional[Tuple[np.ndarray, np.ndarray]]:
-        if fid not in img_cache:
-            p = raw_dir / recs[fid_to_i[fid]]["image"]
-            im = cv2.imread(str(p), cv2.IMREAD_COLOR)
-            if im is None:
-                return None
-            img_cache[fid] = (im, cv2.cvtColor(im, cv2.COLOR_BGR2GRAY))
-            if len(img_cache) > 16:
-                img_cache.popitem(last=False)
-        return img_cache[fid]
+        p = raw_dir / recs[fid_to_i[fid]]["image"]
+        im = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        return None if im is None else (im, cv2.cvtColor(im, cv2.COLOR_BGR2GRAY))
+
+    def measurements(fn):
+        indices = range(k_start, k_end + 1)
+        if workers <= 1:
+            return list(map(fn, indices))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(fn, indices))
 
     # Pass 2: Homography + LK background-registered motion probing along corridor.
     half = 64
     shifts = (-4, -3, 3, 4) if fps >= 35.0 else (-3, -2, 2, 3)
-    all_cands: Dict[int, List[Tuple[float, float, float, float]]] = {}
-    for k in range(k_start, k_end + 1):
+
+    def probe(k):
         fid = gap_ids[k]
         cx, cy = float(uv0[k, 0]), float(uv0[k, 1])
         if not (-20.0 <= cx < W + 20.0 and -20.0 <= cy < H + 20.0):
-            continue
+            return []
         icx, icy = int(round(np.clip(cx, 0, W - 1))), int(round(np.clip(cy, 0, H - 1)))
         left, top = max(0, icx - half), max(0, icy - half)
         right, bot = min(W, icx + half), min(H, icy + half)
         pw, ph = right - left, bot - top
         if pw < 24 or ph < 24:
-            continue
+            return []
         pair = get_im_gray(fid)
         if pair is None:
-            continue
+            return []
         im, gray = pair
         r_l, r_t = max(0, icx - half - 96), max(0, icy - half - 96)
         r_r, r_b = min(W, icx + half + 96), min(H, icy + half + 96)
@@ -470,7 +474,7 @@ def _recover_single_gap(
                 )
             bgs.append(warped)
         if len(bgs) < 2:
-            continue
+            return []
         bg = np.median(np.stack(bgs, axis=0), axis=0)
         ref = im[top:bot, left:right].astype(np.float32)
         delta = np.sqrt(np.mean((ref - bg) ** 2, axis=2))
@@ -502,7 +506,9 @@ def _recover_single_gap(
                 continue
             cands.append((u, v, snr, val))
         cands.sort(key=lambda c: -c[2])
-        all_cands[k] = cands[:8]
+        return cands[:8]
+
+    all_cands = measurements(probe)
 
     # Velocity-guided Viterbi DP from gap_l to gap_r.
     k_a, k_b = k_start - 1, k_end + 1
@@ -511,7 +517,7 @@ def _recover_single_gap(
         k_b: [(float(obs[gap_r][0]), float(obs[gap_r][1]), 50.0, 50.0)],
     }
     for k in range(k_start, k_end + 1):
-        nodes[k] = all_cands.get(k, [])
+        nodes[k] = all_cands[k - k_start]
 
     dp: Dict[Tuple[int, int], Tuple[float, Optional[Tuple[int, int]]]] = {(k_a, 0): (0.0, None)}
     for k in range(k_start, k_b + 1):
@@ -570,15 +576,15 @@ def _recover_single_gap(
 
     # Pass 3: Tight subpixel `locate_ball` measurement along refined ballistic corridor.
     vel2 = np.gradient(uv2, axis=0)
-    fine: Dict[int, Tuple[np.ndarray, float]] = {}
-    for k in range(k_start, k_end + 1):
+
+    def refine(k):
         fid = gap_ids[k]
         cx, cy = float(uv2[k, 0]), float(uv2[k, 1])
         if not (4.0 <= cx < W - 4.0 and 4.0 <= cy < H - 4.0):
-            continue
+            return None
         pair = get_im_gray(fid)
         if pair is None:
-            continue
+            return None
         images: Dict[int, Tuple[np.ndarray, Optional[np.ndarray]]] = {0: (pair[0], None)}
         for sh in shifts:
             nk = k + sh
@@ -590,8 +596,11 @@ def _recover_single_gap(
         if found is not None:
             pt, mass = found
             if math.hypot(float(pt[0]) - cx, float(pt[1]) - cy) <= 10.0 and mass >= 0.4:
-                fine[fid] = (np.asarray(pt, dtype=np.float64), float(mass))
+                return fid, (np.asarray(pt, dtype=np.float64), float(mass))
+        return None
 
+    fine = dict(item for item in measurements(refine) if item is not None)
+    get_im_gray.cache_clear()
     fine_fids = sorted(fine)
     if len(fine_fids) < max(8, int(0.30 * len(in_frame_ks))):
         return reject(f"few_fine_matches({len(fine_fids)})")
@@ -685,6 +694,7 @@ def recover_airborne_ball_gaps(
     k1s: Optional[np.ndarray] = None,
     skip_if_present: bool = True,
     dry_run: bool = False,
+    workers: int = 1,
 ) -> Dict[str, Any]:
     """Recover airborne balls lost against cluttered backgrounds across long same-shot gaps.
 
@@ -763,6 +773,7 @@ def recover_airborne_ball_gaps(
             obs_h=obs_h,
             fps=fps,
             img_wh=img_wh,
+            workers=workers,
         )
         gap_reports.append(rep)
         if rep["accepted"]:

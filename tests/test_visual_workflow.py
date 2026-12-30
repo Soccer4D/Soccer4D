@@ -239,6 +239,27 @@ def test_chat_requires_pose_checks_and_resumes_read_only_verification(player_cli
     assert "qa/pose_audit.json" in (c.out / "prediction_lock.sha256").read_text()
 
 
+@pytest.mark.parametrize("module", [review, api])
+def test_review_actor_lists_keep_repeatable_flags_and_check_unknown_ids(player_clip, module):
+    c = player_clip
+    options = ["--provider", "mock", "--config", c.base / "missing.yml"] if module is api else []
+    with pytest.raises(ValueError, match=r"Unknown original track ID for --review-actor: \['p2', 'p8'\]"):
+        c.invoke(
+            module, "--review-base", c.base, "--work-dir", c.out, *options,
+            "--review-actor", "p8, p7, p8", "--review-actor", "p2",
+        )
+    assert not (c.root / "config.json").exists()
+
+
+@pytest.mark.parametrize("value", ["", ",p7", "p7, ", "p2,,p7"])
+def test_review_actor_rejects_empty_ids_before_processing(clip, value, capsys):
+    with pytest.raises(SystemExit) as exc:
+        clip.invoke(api, "--work-dir", clip.out, "--review-actor", value)
+    assert exc.value.code == 2
+    assert "--review-actor: Empty track ID" in capsys.readouterr().err
+    assert not clip.out.exists()
+
+
 def test_chat_and_api_share_gait_views_and_freeze_final_audit(player_clip, monkeypatch, tmp_path):
     from soccer_recon.reconstruction import review_gait, review_multiview
 
@@ -281,7 +302,8 @@ def test_chat_and_api_share_gait_views_and_freeze_final_audit(player_clip, monke
     monkeypatch.setattr(review_gait, "gait_report", Mock(side_effect=report))
     monkeypatch.setattr(review_multiview, "render_multiview", Mock(side_effect=render))
     pending = c.root / "pending.json"
-    c.invoke(*cmd)
+    c.invoke(*cmd[:-1], "p7, p7")
+    assert read(c.root / "config.json")["review_actors"] == ["p7"]
     first, second = map(Path, read(pending))
     assert read(first.parent / "brief.json")["gait_alerts"] == [alert]
     # Only --review-actor requests the second window, which has neither alerts nor runs.
@@ -939,4 +961,150 @@ def test_api_parallel_visual_review_handles_cross_window_conflict_and_detail_tie
     assert read(clip.out / "evidence.json")["cuts"] == [33]
     assert all(d["comparison.jpg"] == "low" and d["actors.jpg"] == "low" for d in seen_details)
     assert all(d["pose.jpg"] == "high" and d["ball.jpg"] == "high" for d in seen_details)
+    review.fit.assert_called_once()
+
+
+def test_joint_fit_preserves_evidence_notes_without_extra_fit(player_clip):
+    c = player_clip
+    c.run(rounds=2)
+    for path in map(Path, read(c.root / "pending.json")):
+        ready = read(path.with_name("ready.json"))
+        assert ready["images"][:4] == ["comparison.jpg", "pose.jpg", "ball.jpg", "actors.jpg"]
+        assert set(ready["images"]) == {p.name for p in path.parent.glob("*.jpg")}
+        assert review.JOINT_PROMPT in path.with_name("system.txt").read_text()
+        write(path, _verdict(path.parent))
+    c.run(rounds=2)
+    for path in map(Path, read(c.root / "pending.json")):
+        write(path, {**_verdict(path.parent, "uncertain"), "evidence": {"notes": ["Occluded face."]}})
+    c.run(rounds=2)
+    assert read(c.out / "evidence.json")["notes"] == ["Occluded face."]
+    assert read(c.out / "qa/pose_audit.json")["status"] == "uncertain"
+    assert not (c.root / "round_final").exists()
+    review.fit.assert_called_once()
+
+
+def test_chat_wait_for_replies_continues_through_final_verification(player_clip, monkeypatch):
+    c = player_clip
+    seen = []
+
+    def respond(_seconds):
+        for reply in map(Path, read(c.root / "pending.json")):
+            seen.append(reply.parent.parent.name)
+            review._save(reply, _verdict(reply.parent, "uncertain"))
+
+    monkeypatch.setattr(review.time, "sleep", respond)
+    c.invoke(review, "--review-base", c.base, "--work-dir", c.out, "--device", "cpu",
+             "--review-rounds", 1, "--review-window", 2, "--wait-for-replies", 5)
+    assert seen == ["round_01", "round_01", "round_final", "round_final"]
+    review.fit.assert_called_once()
+    assert read(c.out / "review_run.json")["pose_audit"]["status"] == "uncertain"
+    assert not (c.root / "pending.json").exists()
+    assert (c.out / "prediction_lock.sha256").exists()
+
+
+def test_parallel_review_dispatches_before_last_page_and_merges_in_order(clip, monkeypatch):
+    import threading
+
+    c = clip
+    started = threading.Event()
+    make_pack = review_images.make_review_pack
+
+    def pages(*args, **kwargs):
+        publish = kwargs.pop("on_window", None)
+        packs = make_pack(*args, **kwargs)
+        if publish:
+            # Exercise reverse completion without relying on scheduler timing.
+            publish(packs[1])
+            assert started.wait(5), "API submission waited for all review pages"
+            publish(packs[0])
+        return packs
+
+    def respond(*, image_paths, **kwargs):
+        name = image_paths[0][0].parent.name
+        if name == "window_0002":
+            started.set()
+        return json.dumps({"evidence": {"notes": [name]}}), {}
+
+    monkeypatch.setattr(review_images, "make_review_pack", pages)
+    api.call_multimodal_api.side_effect = respond
+    c.invoke(api, "--review-base", c.base, "--work-dir", c.out, "--device", "cpu",
+             "--review-window", 2, "--review-rounds", 1, "--api-concurrency", 2,
+             "--config", c.base / "none.yaml", "--provider", "openai", "--model", "fake")
+    assert read(c.out / "evidence.json")["notes"] == ["window_0001", "window_0002"]
+    assert api.call_multimodal_api.call_count == 2
+
+
+def test_review_reports_timings_without_counting_concurrent_intervals_twice(clip):
+    from soccer_recon.reconstruction.latency import api_floor, summarize
+
+    events = [
+        dict(stage="pages", start=1.0, elapsed_s=10, completed=True),
+        dict(stage="api", start=5.0, elapsed_s=3, completed=True),
+        dict(stage="api", start=9.0, elapsed_s=4, completed=True),
+        dict(stage="api", start=20.0, elapsed_s=2, completed=False),
+    ]
+    report = summarize(events[::-1])
+    assert report["wall_s"] == 21 and report["measured_union_s"] == 14
+    assert report["unmeasured_gaps_s"] == 7
+    assert report["stage_s_including_overlap"] == {"pages": 10, "api": 9}
+    assert report["failed_intervals"] == ["api"]
+    assert api_floor([
+        dict(stage="plan_chunk_01", elapsed_s=20), dict(stage="plan_chunk_02", elapsed_s=16),
+        dict(stage="visual_review", request="round_01/window_0010/1", elapsed_s=17),
+        dict(stage="visual_review", request="round_01/window_0002/2", elapsed_s=13),
+        dict(stage="visual_review", request="round_final/window_0002/1", elapsed_s=10),
+    ])["model_lower_bound_s"] == 47
+
+
+def test_interrupted_stream_never_reuses_replies_on_changed_motion(player_clip, monkeypatch):
+    c = player_clip
+    make_pack = review_images.make_review_pack
+
+    def stop_after_capture(*args, **kwargs):
+        make_pack(*args, **kwargs)
+        raise RuntimeError("Interrupted before index commit")
+
+    # An interruption after a window is available can leave a valid reply but no round index.
+    monkeypatch.setattr(review_images, "make_review_pack", stop_after_capture)
+    with pytest.raises(RuntimeError, match="Interrupted"):
+        c.run()
+    first = c.root / "round_01/window_0001"
+    assert (first / "ready.json").is_file()
+    write(first / "reply.json", _verdict(first))
+    assert not (first.parent / "windows.json").exists()
+    progress = first.parent / "capture.json"
+    write(progress, {**read(progress), "animation_sha256": "other"})
+    with pytest.raises(ValueError, match="changed during capture"):
+        c.run()
+    review.fit.assert_not_called()
+
+
+def test_resume_version_three_keeps_previous_prompts_and_replies(player_clip):
+    c = player_clip
+    c.run()
+    checkpoint = c.root / "config.json"
+    assert read(checkpoint)["pose_review_version"] == 4
+    # Model the previous public release, which had neither joint instructions
+    # nor ready markers. Both the images and saved Chat answers must be reused.
+    write(checkpoint, {**read(checkpoint), "pose_review_version": 3})
+    first, second = map(Path, read(c.root / "pending.json"))
+    for reply in (first, second):
+        system = reply.with_name("system.txt")
+        prompt = system.read_text(encoding="utf-8")
+        assert prompt.endswith(review.JOINT_PROMPT)
+        system.write_text(prompt.removesuffix(review.JOINT_PROMPT), encoding="utf-8")
+        reply.with_name("ready.json").unlink()
+    write(first, _verdict(first.parent))
+    c.run()
+    assert read(c.root / "pending.json") == [str(second)]
+    assert second.with_name("ready.json").is_file()
+    review_images.capture_frames.assert_called_once()
+    write(second, _verdict(second.parent))
+    c.run()
+    for reply in map(Path, read(c.root / "pending.json")):
+        assert reply.parent.parent.name == "round_final"
+        write(reply, _verdict(reply.parent))
+    c.run()
+    assert read(checkpoint)["pose_review_version"] == 3
+    assert read(c.out / "qa/pose_audit.json")["status"] == "passed"
     review.fit.assert_called_once()

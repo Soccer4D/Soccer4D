@@ -12,7 +12,10 @@ Used identically by BOTH:
 from __future__ import annotations
 
 import math
+import os
 import struct
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -132,6 +135,35 @@ def _fk_joints_world(
     return G[:, :3, 3].copy(), G
 
 
+def _fk_sequence(roots, bodies, j_rest, parents, *, translations=None):
+    """Batch independent time steps while preserving the scalar 4x4 FK products."""
+    count = len(roots)
+    G = np.zeros((count, 22, 4, 4), dtype=np.float64)
+    G[:, :, 3, 3] = 1.0
+    G[:, 0, :3, :3] = roots
+    G[:, 0, :3, 3] = j_rest[0] if translations is None else translations
+    G[:, 1:, :3, :3] = bodies
+    G[:, 1:, :3, 3] = j_rest[1:] - j_rest[parents[1:]]
+    for j, parent in enumerate(parents[1:], 1):
+        G[:, j] = G[:, parent] @ G[:, j]
+    return G
+
+
+def _fk_world_sequence(roots, bodies, xy, j_rest, parents, sole_drop, z_override=None):
+    """Sequence equivalent of _fk_joints_world, including lowered and diving poses."""
+    G = _fk_sequence(roots, bodies, j_rest, parents)
+    joints = G[:, :, :3, 3]
+    if z_override is None:
+        feet = joints[:, [7, 8, 10, 11], 2].min(axis=1)
+        low = joints[:, :, 2].min(axis=1)
+        dz = np.where(feet <= low + 0.03, sole_drop - feet, 0.08 - low)
+    else:
+        dz = z_override - joints[:, 0, 2]
+    joints[:, :, :2] += (xy - joints[:, 0, :2])[:, None]
+    joints[:, :, 2] += dz[:, None]
+    return joints.copy(), G
+
+
 def _build_standing_root(yaw: float, lean_rad: float = 0.0, roll_rad: float = 0.0) -> np.ndarray:
     """World-up standing SMPL-X root rotation: +X=Left, +Y=Up, +Z=Forward(yaw)."""
     R_st = np.column_stack(
@@ -218,12 +250,42 @@ def _audit_single_frame_mesh(
     return float(min(1.0, score)), issues, jw
 
 
+def _track_images(raw_dir, recs, preview_dir):
+    """Read ahead in playback order. Limit live decoded frames even on long clips."""
+    def load(name):
+        path = raw_dir / name
+        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if image is None:
+            raise ValueError(f"Missing source image {path}")
+        if preview_dir is not None:
+            preview = cv2.resize(image, (960, 540), interpolation=cv2.INTER_AREA)
+            if not cv2.imwrite(str(preview_dir / name), preview, [cv2.IMWRITE_JPEG_QUALITY, 82]):
+                raise OSError(f"Could not write preview {preview_dir / name}")
+        return image
+
+    workers = min(len(recs), 12, os.cpu_count() or 1)
+    if workers < 2:
+        for record in recs:
+            yield load(record["image"])
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque()
+        for record in recs:
+            pending.append(pool.submit(load, record["image"]))
+            if len(pending) >= workers:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+
+
 def track_scene_actors(
     recs: List[Dict[str, Any]],
     cams: List[Tuple[np.ndarray, np.ndarray, np.ndarray]],
     raw_dir: Path,
     fps: float,
     ball_uvs: Optional[np.ndarray] = None,
+    *,
+    preview_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     """Deterministically track all scene actors (`p1, p2, ...`) and audit each actor's predicted 3D mesh.
 
@@ -232,8 +294,7 @@ def track_scene_actors(
     """
     N = len(recs)
     per_frame_dets: List[List[dict]] = []
-    for i, r in enumerate(recs):
-        bgr = cv2.imread(str(raw_dir / r["image"]), cv2.IMREAD_COLOR)
+    for i, (r, bgr) in enumerate(zip(recs, _track_images(raw_dir, recs, preview_dir))):
         H_im, W_im = bgr.shape[:2]
         K, R, C = cams[i]
         k1_i = parse_frame_camera_k1(r)
@@ -954,18 +1015,21 @@ def _despike_rot_seq_so3(
 
 
 def _geodesic_smooth_rot_seq(R_seq: np.ndarray, n_passes: int = 6) -> np.ndarray:
-    """Intrinsic wraparound-free SO(3) binomial/Gaussian smoothing (`[0.25, 0.5, 0.25]` per pass) on `(M, 3, 3)`."""
-    M = len(R_seq)
-    if M < 3 or n_passes <= 0:
-        return R_seq.copy()
+    """Smooth independent joint rotations over time, with shape (T, ..., 3, 3)."""
     cur = R_seq.copy()
+    if len(cur) < 3 or n_passes <= 0:
+        return cur
     for _ in range(n_passes):
-        nxt = cur.copy()
-        d_prev = Rotation.from_matrix(np.einsum("mji,mjk->mik", cur[1:-1], cur[:-2])).as_rotvec()
-        d_next = Rotation.from_matrix(np.einsum("mji,mjk->mik", cur[1:-1], cur[2:])).as_rotvec()
+        # Flatten joint and time only *after* slicing the temporal neighbours.
+        # Both increments must be computed from the same unmodified pass.
+        mid = cur[1:-1].reshape(-1, 3, 3)
+        prev = cur[:-2].reshape(-1, 3, 3)
+        nxt = cur[2:].reshape(-1, 3, 3)
+        d_prev = Rotation.from_matrix(np.einsum("mji,mjk->mik", mid, prev)).as_rotvec()
+        d_next = Rotation.from_matrix(np.einsum("mji,mjk->mik", mid, nxt)).as_rotvec()
         step = 0.25 * (d_prev + d_next)
-        nxt[1:-1] = np.einsum("mij,mjk->mik", cur[1:-1], Rotation.from_rotvec(step).as_matrix())
-        cur = nxt
+        result = np.einsum("mij,mjk->mik", mid, Rotation.from_rotvec(step).as_matrix())
+        cur[1:-1] = result.reshape(cur[1:-1].shape)
     return cur
 
 
@@ -1288,7 +1352,8 @@ def fuse_actor_pose_sequence(
             n_body_despiked += nd_j
             t_eval_j = np.clip(span, kj_c[0], kj_c[-1])
             Rj_seq = Slerp(kj_c, Rotation.from_matrix(Rj_c))(t_eval_j).as_matrix()
-            R_body_out[:, j] = _geodesic_smooth_rot_seq(Rj_seq, n_passes=n_sm_passes)
+            R_body_out[:, j] = Rj_seq
+        R_body_out = _geodesic_smooth_rot_seq(R_body_out, n_passes=n_sm_passes)
     elif len(rv_keys_raw) == 1:
         k0 = rv_keys_raw[0]
         rv0 = tr["obs"][k0]["rotvec"]
@@ -1307,12 +1372,9 @@ def fuse_actor_pose_sequence(
             phase += 2.0 * math.pi * (0.95 + 0.24 * float(speed[mi])) * dt
 
     # Compute smooth grounded pelvis height Z_pelvis(t) and pelvis-ray image-aligned (X, Y)
-    jw_rel_sm = np.zeros((M, 22, 3), dtype=np.float64)
-    z_pelvis_raw = np.zeros(M, dtype=np.float64)
-    for mi in range(M):
-        jw_tmp, _ = _fk_joints_world(R_root_out[mi], R_body_out[mi], np.zeros(2), j_rest, parents, sole_drop)
-        jw_rel_sm[mi] = jw_tmp - jw_tmp[0:1]
-        z_pelvis_raw[mi] = jw_tmp[0, 2]
+    grounded, _ = _fk_world_sequence(R_root_out, R_body_out, np.zeros(2), j_rest, parents, sole_drop)
+    jw_rel_sm = grounded - grounded[:, :1]
+    z_pelvis_raw = grounded[:, 0, 2]
 
     if M >= 5:
         z_sm = gaussian_filter1d(z_pelvis_raw, sigma=sigma_z, mode="nearest")
@@ -1390,38 +1452,41 @@ def fuse_actor_pose_sequence(
         if any(e["n_adjusted_frames"] for e in events):
             mesh_stats["mode"] = "mesh_so3_with_events" if has_mesh else "fallback_bio_with_events"
     if raw_R_root_arr is not None and raw_R_body_arr is not None and raw_R_cam0_arr is not None:
-        dp_l, rdeg_l, ldeg_l, p2d_l = [], [], [], []
-        pts_r_seq, pts_f_seq, pts_fw_seq, ks_seq = [], [], [], []
-        for idx_k, k in enumerate(rv_keys_raw):
-            mi = k - tr["f0"]
-            jw_r, _ = _fk_joints_world(raw_R_root_arr[idx_k], raw_R_body_arr[idx_k], np.zeros(2), j_rest, parents, sole_drop)
-            jr_rel = jw_r - jw_r[0:1]
-            jf_rel = jw_rel_sm[mi]
-            jw_f = jf_rel + np.array([xy_out[mi, 0], xy_out[mi, 1], z_pelvis_out[mi]])[None, :]
-            dp_l.append(float(np.linalg.norm(jf_rel - jr_rel, axis=1).mean() * 100.0))
-            rdeg_l.append(float(np.degrees(np.linalg.norm(Rotation.from_matrix(raw_R_root_arr[idx_k].T @ R_root_out[mi]).as_rotvec()))))
-            la = [
-                float(np.degrees(np.linalg.norm(Rotation.from_matrix(raw_R_body_arr[idx_k, j].T @ R_body_out[mi, j]).as_rotvec())))
-                for j in (3, 4, 6, 7, 15, 16, 17, 18)
-            ]
-            ldeg_l.append(max(la))
-            obs_k = tr["obs"][k]
-            if obs_k.get("transl_cam") is not None and obs_k.get("K_mesh") is not None:
-                jc = _fk_camera_joints_22(raw_R_cam0_arr[idx_k], raw_R_body_arr[idx_k], obs_k["transl_cam"], j_rest, parents)
-                Km = obs_k["K_mesh"]
-                uv_nat = (jc @ Km.T)[:, :2] / np.maximum(jc[:, 2:3], 0.5)
-                uv_f = _proj_pts(jw_f, *cams[k], k1=float(k1s[k]) if k1s is not None else 0.0)
-                p2d_l.append(float(np.linalg.norm(uv_f - uv_nat, axis=1).mean()))
-            pts_r_seq.append(jr_rel)
-            pts_f_seq.append(jf_rel)
-            pts_fw_seq.append(jw_f)
-            ks_seq.append(k)
-        acc_r_l, acc_f_l, wacc_f_l = [], [], []
-        for idx_s in range(1, len(ks_seq) - 1):
-            if ks_seq[idx_s] - ks_seq[idx_s - 1] == 1 and ks_seq[idx_s + 1] - ks_seq[idx_s] == 1:
-                acc_r_l.append(float(np.linalg.norm(pts_r_seq[idx_s + 1] - 2.0 * pts_r_seq[idx_s] + pts_r_seq[idx_s - 1], axis=1).mean() * 100.0))
-                acc_f_l.append(float(np.linalg.norm(pts_f_seq[idx_s + 1] - 2.0 * pts_f_seq[idx_s] + pts_f_seq[idx_s - 1], axis=1).mean() * 100.0))
-                wacc_f_l.append(float(np.linalg.norm(pts_fw_seq[idx_s + 1] - 2.0 * pts_fw_seq[idx_s] + pts_fw_seq[idx_s - 1], axis=1).mean() * 100.0))
+        ks_seq = np.asarray(rv_keys_raw)
+        rows = ks_seq - tr["f0"]
+        raw_pts, _ = _fk_world_sequence(raw_R_root_arr, raw_R_body_arr, np.zeros(2), j_rest, parents, sole_drop)
+        raw_rel = raw_pts - raw_pts[:, :1]
+        fitted_rel = jw_rel_sm[rows]
+        fitted = fitted_rel + np.column_stack((xy_out[rows], z_pelvis_out[rows]))[:, None]
+        dp_l = (np.linalg.norm(fitted_rel - raw_rel, axis=-1).mean(axis=1) * 100.0).tolist()
+        root_delta = raw_R_root_arr.swapaxes(-1, -2) @ R_root_out[rows]
+        rdeg_l = np.degrees(np.linalg.norm(Rotation.from_matrix(root_delta).as_rotvec(), axis=1)).tolist()
+        limbs = [3, 4, 6, 7, 15, 16, 17, 18]
+        limb_delta = raw_R_body_arr[:, limbs].swapaxes(-1, -2) @ R_body_out[rows][:, limbs]
+        vecs = Rotation.from_matrix(limb_delta.reshape(-1, 3, 3)).as_rotvec()
+        ldeg_l = np.degrees(np.linalg.norm(vecs, axis=1)).reshape(-1, len(limbs)).max(axis=1).tolist()
+        p2d_l = []
+        visible = [i for i, k in enumerate(rv_keys_raw) if tr["obs"][k].get("transl_cam") is not None
+                   and tr["obs"][k].get("K_mesh") is not None]
+        if visible:
+            native = [tr["obs"][rv_keys_raw[i]] for i in visible]
+            jc = _fk_sequence(raw_R_cam0_arr[visible], raw_R_body_arr[visible], j_rest, parents,
+                              translations=[obs["transl_cam"] for obs in native])[:, :, :3, 3].copy()
+            Km = np.asarray([obs["K_mesh"] for obs in native])
+            uv_nat = (jc @ Km.swapaxes(-1, -2))[:, :, :2] / np.maximum(jc[:, :, 2:3], 0.5)
+            for i, uv in zip(visible, uv_nat):
+                k = rv_keys_raw[i]
+                uv_f = _proj_pts(fitted[i], *cams[k], k1=float(k1s[k]) if k1s is not None else 0.0)
+                p2d_l.append(float(np.linalg.norm(uv_f - uv, axis=1).mean()))
+
+        adjacent = np.diff(ks_seq) == 1
+        continuous = adjacent[:-1] & adjacent[1:]
+
+        def jitter(pts):
+            acc = (pts[2:] - 2.0 * pts[1:-1] + pts[:-2])[continuous]
+            return (np.linalg.norm(acc, axis=-1).mean(axis=1) * 100.0).tolist()
+
+        acc_r_l, acc_f_l, wacc_f_l = map(jitter, (raw_rel, fitted_rel, fitted))
         mesh_stats.update(
             {
                 "med_joint_diff_cm": round(float(np.median(dp_l)), 2) if dp_l else None,

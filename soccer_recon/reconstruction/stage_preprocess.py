@@ -10,16 +10,16 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import multiprocessing as mp
 import os
 import re
+import sys
 import time
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
 from soccer_recon.reconstruction.frame_rate import resolve_fps
@@ -29,14 +29,10 @@ from soccer_recon.reconstruction.ball3d_physics_wrapper import (
     parse_frame_ball_height,
     smooth_cameras_shot_aware,
 )
-from soccer_recon.reconstruction.player_pose_engine import (
-    audit_scene_tracks,
-    build_player_pose_sheet,
-    track_scene_actors,
-)
 from soccer_recon.calibration.camera_ball_refiner import load_frame_records, refine_sequence_dir
 from soccer_recon.reconstruction.crowd_ball_recovery import recover_airborne_ball_gaps
 from soccer_recon.reconstruction.trajectory_review import sustained_heights
+from soccer_recon.reconstruction.latency import timed
 
 
 def _extract_frame_id(path: Path, fallback_idx: int) -> int:
@@ -44,18 +40,62 @@ def _extract_frame_id(path: Path, fallback_idx: int) -> int:
     return int(m[-1]) if m else fallback_idx
 
 
-def _run_unified_inference_if_needed(
-    *,
-    work_raw_dir: Path,
-    images_dir: Optional[Path],
-    video_path: Optional[Path],
-    frame_start: Optional[int],
-    frame_end: Optional[int],
-    fps: float,
-    device: str = "cuda:0",
-    issia_ball_height_dir: Optional[Path] = None,
-) -> None:
-    """Populate `work_raw_dir` with `<fid:011d>.jpg` + `<fid:011d>.json` via UnifiedSoccerEngine + PnLCalib."""
+def _default_refine_workers(device_count: int = 1) -> int:
+    # Interactive callers have no importable main script for spawn.
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    if mp.current_process().daemon or not main_file or not Path(main_file).is_file():
+        return 1
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    return max(1, min(48, max(16, 6 * device_count), available // 2))
+
+
+def _inference_devices(device: str, override: Optional[str]) -> List[str]:
+    if override is None:
+        return [device]
+    if override == "auto":
+        import torch
+
+        return [f"cuda:{i}" for i in range(torch.cuda.device_count())] or [device]
+    names = [v.strip() for v in override.split(",")]
+    if any(not re.fullmatch(r"cuda:(0|[1-9]\d*)", name) for name in names) or len(set(names)) != len(names):
+        raise ValueError("--inference-devices expects distinct CUDA device IDs such as cuda:0,cuda:1")
+    return names
+
+
+def _inference_shards(count: int, workers: int) -> List[List[int]]:
+    """Interleave whole 8-frame batches. Hard-to-calibrate shots can be very localized."""
+    shards = [[] for _ in range(min(workers, (count + 7) // 8))]
+    for i, start in enumerate(range(0, count, 8)):
+        shards[i % len(shards)].extend(range(start, min(count, start + 8)))
+    return shards
+
+
+def _merge_features(parts, shards):
+    if len(parts) == 1:
+        return parts[0]
+    n = sum(map(len, shards))
+    cams, objects = [None] * n, [None] * n
+    features = {}
+    for name, sample in parts[0][2].items():
+        features[name] = None if sample is None else np.empty((n, *sample.shape[1:]), dtype=sample.dtype)
+    for (blocks, detections, data), indices in zip(parts, shards, strict=True):
+        if data.keys() != features.keys():
+            raise RuntimeError("Missing feature in inference shard")
+        for i, c, o in zip(indices, blocks, detections, strict=True):
+            cams[i], objects[i] = c, o
+        for name, value in data.items():
+            dst = features[name]
+            if (value is None) != (dst is None):
+                raise RuntimeError(f"Inconsistent feature {name} across inference devices")
+            if value is not None:
+                if value.dtype != dst.dtype or value.shape != (len(indices), *dst.shape[1:]):
+                    raise RuntimeError(f"Inconsistent shape or dtype of {name} across inference devices")
+                dst[indices] = value
+    return cams, objects, features
+
+
+def _infer_features(frames, device, issia_ball_height_dir, *, primary, camera_workers=1):
+    """Independent inference only. Keep the primary model for the global temporal pass."""
     import torch
     import torch.nn as nn
     from soccer_recon.perception.ball_height_head import BallHeightHead
@@ -63,61 +103,25 @@ def _run_unified_inference_if_needed(
         DEFAULT_UNIFIED_CKPT,
         UnifiedSoccerEngine,
         _normalize_camera_block,
-        build_slim_frame_record,
     )
     from soccer_recon.calibration.pnlcalib_wrapper import PnLCalibEstimator
 
-    work_raw_dir.mkdir(parents=True, exist_ok=True)
-    # Gather frames (including up to 24 warm-up frames for causal BallHeightHead!)
-    bgr_frames: List[np.ndarray] = []
-    frame_ids: List[int] = []
-    src_paths: List[Optional[Path]] = []
-
-    if images_dir is not None:
-        all_imgs = sorted(
-            p for p in images_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")
-        )
-        indexed = [(_extract_frame_id(p, i), p) for i, p in enumerate(all_imgs)]
-        indexed.sort(key=lambda x: x[0])
-        f_lo = indexed[0][0] if frame_start is None else int(frame_start)
-        f_hi = indexed[-1][0] if frame_end is None else int(frame_end)
-        warm_lo = f_lo - 24
-        for fid, p in indexed:
-            if warm_lo <= fid <= f_hi:
-                im = cv2.imread(str(p), cv2.IMREAD_COLOR)
-                if im is not None:
-                    bgr_frames.append(im)
-                    frame_ids.append(fid)
-                    src_paths.append(p)
-        target_lo, target_hi = f_lo, f_hi
-    elif video_path is not None:
-        cap = cv2.VideoCapture(str(video_path))
-        if not cap.isOpened():
-            raise FileNotFoundError(f"Cannot open video: {video_path}")
-        tot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        f_lo = 0 if frame_start is None else max(0, int(frame_start))
-        f_hi = (tot - 1) if frame_end is None else min(tot - 1, int(frame_end))
-        warm_lo = max(0, f_lo - 24)
-        cap.set(cv2.CAP_PROP_POS_FRAMES, warm_lo)
-        for fid in range(warm_lo, f_hi + 1):
-            ok, im = cap.read()
-            if not ok:
-                break
-            bgr_frames.append(im)
-            frame_ids.append(fid)
-            src_paths.append(None)
-        cap.release()
-        target_lo, target_hi = f_lo, f_hi
-    else:
-        raise ValueError("Provide --raw-dir, --images-dir, or --video")
-
-    if not bgr_frames:
-        raise RuntimeError("No frames loaded for inference")
-
-    print(f"[stage_preprocess] Running PnLCalib + UnifiedSoccerEngine on {len(bgr_frames)} frames (target [{target_lo}..{target_hi}])...", flush=True)
+    if not primary:
+        cv2.setNumThreads(1)
+        torch.set_num_threads(min(4, torch.get_num_threads()))
+    bgr_frames = [cv2.imread(str(frame), cv2.IMREAD_COLOR) if isinstance(frame, Path) else frame for frame in frames]
+    if any(im is None for im in bgr_frames):
+        raise RuntimeError("Source image disappeared during inference")
+    started = time.perf_counter()
     pnl_est = PnLCalibEstimator(device=device, qc_mode="relaxed")
-    cam_recs = [pnl_est.estimate_bgr(bgr)[0] for bgr in bgr_frames]
+    if camera_workers > 1:
+        with ProcessPoolExecutor(max_workers=camera_workers, mp_context=mp.get_context("spawn"),
+                                 initializer=cv2.setNumThreads, initargs=(1,)) as pool:
+            cam_recs = pnl_est.estimate_sequence(bgr_frames, pool)
+    else:
+        cam_recs = [pnl_est.estimate_bgr(bgr)[0] for bgr in bgr_frames]
+    print(f"[stage_preprocess] {device} PnLCalib {len(bgr_frames)} frames in {time.perf_counter()-started:.2f}s", flush=True)
+    del pnl_est
 
     engine = UnifiedSoccerEngine(
         checkpoint_path=DEFAULT_UNIFIED_CKPT,
@@ -125,8 +129,6 @@ def _run_unified_inference_if_needed(
         use_ensemble=(issia_ball_height_dir is None),
         enable_mesh=True,
     )
-    # The causal ball features use this rate for per-frame time deltas.
-    engine.fps = fps
     if issia_ball_height_dir is not None and (issia_ball_height_dir / "ensemble_selection.json").is_file():
         ens_meta = json.loads((issia_ball_height_dir / "ensemble_selection.json").read_text(encoding="utf-8"))
         heads = nn.ModuleList()
@@ -193,8 +195,7 @@ def _run_unified_inference_if_needed(
         th_l.append(np.stack(th_b, axis=0)); hi_l.append(np.stack(hi_b, axis=0))
         objs_all.extend(out_b["objects"])
 
-    bh_all = engine.predict_sequence_ball_heights(
-        frame_ids=np.asarray(frame_ids, dtype=np.int64),
+    features = dict(
         raw_local=np.concatenate(raw_local_l, axis=0),
         raw_scene=np.concatenate(raw_scene_l, axis=0),
         ball_boxes_in=np.concatenate(boxes_l, axis=0),
@@ -209,10 +210,117 @@ def _run_unified_inference_if_needed(
         crop_fpn=np.concatenate(cfpn_l, axis=0) if cfpn_l else None,
         crops_pix=np.concatenate(cpix_l, axis=0) if cpix_l else None,
     )
+    print(f"[stage_preprocess] {device} features ready in {time.perf_counter()-started:.2f}s", flush=True)
+    part = (cam_blocks, objs_all, features)
+    return (engine, part) if primary else part
 
-    for i, fid in enumerate(frame_ids):
+
+def _run_unified_inference_if_needed(
+    *,
+    work_raw_dir: Path,
+    images_dir: Optional[Path],
+    video_path: Optional[Path],
+    frame_start: Optional[int],
+    frame_end: Optional[int],
+    fps: float,
+    device: str = "cuda:0",
+    inference_devices: Optional[str] = None,
+    issia_ball_height_dir: Optional[Path] = None,
+    workers: int = 1,
+) -> None:
+    """Populate `work_raw_dir` with `<fid:011d>.jpg` + `<fid:011d>.json` via UnifiedSoccerEngine + PnLCalib."""
+    from soccer_recon.perception.infer_unified import build_slim_frame_record
+
+    work_raw_dir.mkdir(parents=True, exist_ok=True)
+    # Gather frames (including up to 24 warm-up frames for causal BallHeightHead!)
+    bgr_frames: List[np.ndarray] = []
+    frame_ids: List[int] = []
+    src_paths: List[Optional[Path]] = []
+
+    if images_dir is not None:
+        with os.scandir(images_dir) as entries:
+            all_imgs = sorted(Path(e.path) for e in entries
+                              if e.name.lower().endswith((".jpg", ".jpeg", ".png")) and e.is_file())
+        if not all_imgs:
+            raise FileNotFoundError(f"No images found in {images_dir}")
+        indexed = [(_extract_frame_id(p, i), p) for i, p in enumerate(all_imgs)]
+        indexed.sort(key=lambda x: x[0])
+        f_lo = indexed[0][0] if frame_start is None else int(frame_start)
+        f_hi = indexed[-1][0] if frame_end is None else int(frame_end)
+        warm_lo = f_lo - 24
+        selected = [(fid, p) for fid, p in indexed if warm_lo <= fid <= f_hi]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            decoded = pool.map(cv2.imread, [str(path) for _, path in selected])
+            for (fid, p), im in zip(selected, decoded):
+                if im is not None:
+                    bgr_frames.append(im)
+                    frame_ids.append(fid)
+                    src_paths.append(p)
+        target_lo, target_hi = f_lo, f_hi
+    elif video_path is not None:
+        cap = cv2.VideoCapture(str(video_path))
+        if not cap.isOpened():
+            raise FileNotFoundError(f"Cannot open video: {video_path}")
+        tot = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        f_lo = 0 if frame_start is None else max(0, int(frame_start))
+        f_hi = (tot - 1) if frame_end is None else min(tot - 1, int(frame_end))
+        warm_lo = max(0, f_lo - 24)
+        cap.set(cv2.CAP_PROP_POS_FRAMES, warm_lo)
+        for fid in range(warm_lo, f_hi + 1):
+            ok, im = cap.read()
+            if not ok:
+                break
+            bgr_frames.append(im)
+            frame_ids.append(fid)
+            src_paths.append(None)
+        cap.release()
+        target_lo, target_hi = f_lo, f_hi
+    else:
+        raise ValueError("Provide --raw-dir, --images-dir, or --video")
+
+    if not bgr_frames:
+        raise RuntimeError("No frames loaded for inference")
+
+    if len(set(frame_ids)) != len(frame_ids):
+        raise ValueError("Duplicate frame IDs in source images")
+    print(f"[stage_preprocess] Running PnLCalib + UnifiedSoccerEngine on {len(bgr_frames)} frames (target [{target_lo}..{target_hi}])...", flush=True)
+    devices = _inference_devices(device, inference_devices)
+    # Partition only on the original 8-image boundaries. The last (partial) batch
+    # always stays intact. Workers never estimate heights from truncated history.
+    shards = _inference_shards(len(frame_ids), len(devices))
+    # Bound nested CPU workers by the request-wide budget and amortize startup.
+    camera_workers = max(1, min(4, workers // len(shards), len(frame_ids) // (16 * len(shards))))
+    print(f"[stage_preprocess] {len(shards)} device(s), {camera_workers} camera workers per device", flush=True)
+    if len(shards) == 1:
+        engine, local = _infer_features(
+            bgr_frames, devices[0], issia_ball_height_dir, primary=True, camera_workers=camera_workers
+        )
+        parts = [local]
+    else:
+        # A fresh interpreter is required for a CUDA worker. Send paths instead
+        # of decoded images where possible to keep IPC bounded on JPEG input.
+        source = src_paths if images_dir is not None else bgr_frames
+        with ProcessPoolExecutor(max_workers=len(shards) - 1, mp_context=mp.get_context("spawn")) as pool:
+            jobs = [
+                pool.submit(_infer_features, [source[j] for j in indices],
+                            devices[i], issia_ball_height_dir, primary=False, camera_workers=camera_workers)
+                for i, indices in enumerate(shards[1:], 1)
+            ]
+            engine, local = _infer_features(
+                [bgr_frames[j] for j in shards[0]], devices[0], issia_ball_height_dir,
+                primary=True, camera_workers=camera_workers,
+            )
+            parts = [local, *(job.result() for job in jobs)]
+    cam_blocks, objs_all, features = _merge_features(parts, shards)
+    del parts, local
+    # Reconstruct true frame deltas on the global timeline, including warm-up frames.
+    engine.fps = fps
+    bh_all = engine.predict_sequence_ball_heights(frame_ids=np.asarray(frame_ids, dtype=np.int64), **features)
+
+    def save_frame(i):
+        fid = frame_ids[i]
         if fid < target_lo or fid > target_hi:
-            continue
+            return
         oh_i, ow_i = bgr_frames[i].shape[:2]
         img_name = f"{fid:011d}.jpg"
         dst_jpg = work_raw_dir / img_name
@@ -233,6 +341,11 @@ def _run_unified_inference_if_needed(
         (work_raw_dir / f"{fid:011d}.json").write_text(
             json.dumps(rec, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
         )
+
+    # Network workspaces have non-trivial create/link latency. Each frame has
+    # its own target files. Consume the iterator to propagate any worker errors.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(save_frame, range(len(frame_ids))))
 
 
 def _copy_or_link_existing_raw(
@@ -532,6 +645,12 @@ def _build_single_vlm_bundle(
     core_frame_range: Optional[List[int]] = None,
 ) -> Dict[str, Any]:
     """Build the 4 compact visual sheets (overview, curve, events zoom, player pose audit) + 1 `llm_brief.json`."""
+    # Spawned camera workers don't need the SMPL-X or plotting runtimes.
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from soccer_recon.reconstruction.player_pose_engine import audit_scene_tracks, build_player_pose_sheet
+
     out_dir.mkdir(parents=True, exist_ok=True)
     N = len(recs)
     fids = [int(r["frame_id"]) for r in recs]
@@ -766,6 +885,8 @@ def build_vlm_pack(
     input_source: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Create compact VLM bundle (`vlm_pack/`) — one bundle per requested window."""
+    from soccer_recon.reconstruction.player_pose_engine import track_scene_actors
+
     raw_dir = work_dir / "raw_jsons"
     pack_dir = work_dir / "vlm_pack"
     pack_dir.mkdir(parents=True, exist_ok=True)
@@ -890,7 +1011,9 @@ def run_stage_preprocess(
     frame_end: Optional[int] = None,
     fps: float | None = None,
     device: str = "cuda:0",
+    inference_devices: Optional[str] = None,
     issia_ball_height_dir: Optional[Path] = None,
+    refine_workers: Optional[int] = None,
     skip_method1: bool = False,
     skip_method2: bool = False,
     force_refine: bool = False,
@@ -904,47 +1027,61 @@ def run_stage_preprocess(
     work_raw_dir = work_dir / "raw_jsons"
     fps = resolve_fps(fps, video=video_path)
 
-    if raw_dir is not None:
-        _copy_or_link_existing_raw(raw_dir.resolve(), work_raw_dir, frame_start, frame_end)
-    else:
-        _run_unified_inference_if_needed(
-            work_raw_dir=work_raw_dir,
-            images_dir=images_dir.resolve() if images_dir else None,
-            video_path=video_path.resolve() if video_path else None,
-            frame_start=frame_start,
-            frame_end=frame_end,
-            fps=fps,
-            device=device,
-            issia_ball_height_dir=issia_ball_height_dir.resolve() if issia_ball_height_dir else None,
-        )
+    if refine_workers is not None and refine_workers < 1:
+        raise ValueError("--refine-workers must be positive")
+    if refine_workers is None:
+        devices = [device] if raw_dir else _inference_devices(device, inference_devices)
+        refine_workers = _default_refine_workers(len(devices))
+    with timed(work_dir, "perception"):
+        if raw_dir is not None:
+            _copy_or_link_existing_raw(raw_dir.resolve(), work_raw_dir, frame_start, frame_end)
+        else:
+            _run_unified_inference_if_needed(
+                work_raw_dir=work_raw_dir,
+                images_dir=images_dir.resolve() if images_dir else None,
+                video_path=video_path.resolve() if video_path else None,
+                frame_start=frame_start,
+                frame_end=frame_end,
+                fps=fps,
+                device=device,
+                inference_devices=inference_devices,
+                workers=refine_workers,
+                issia_ball_height_dir=issia_ball_height_dir.resolve() if issia_ball_height_dir else None,
+            )
 
-    refine_summary = refine_sequence_dir(
-        work_raw_dir,
-        enable_method1=not skip_method1,
-        enable_method2=not skip_method2,
-        skip_if_present=not force_refine,
-        refine_distortion=True,
-    )
-    json_paths, recs = load_frame_records(work_raw_dir)
-    if not skip_method2:
-        refine_summary["method3_crowd_ball"] = recover_airborne_ball_gaps(
+    t_inference = time.perf_counter()
+    print(f"[stage_preprocess] Inputs ready in {t_inference-t0:.2f}s. Refinement workers: {refine_workers}", flush=True)
+    with timed(work_dir, "refine"):
+        refine_summary = refine_sequence_dir(
             work_raw_dir,
+            enable_method1=not skip_method1,
+            enable_method2=not skip_method2,
+            skip_if_present=not force_refine,
+            refine_distortion=True,
+            workers=refine_workers,
+        )
+        json_paths, recs = load_frame_records(work_raw_dir)
+        if not skip_method2:
+            refine_summary["method3_crowd_ball"] = recover_airborne_ball_gaps(
+                work_raw_dir,
+                recs,
+                fps=fps,
+                json_paths=json_paths,
+                skip_if_present=not force_refine,
+                workers=min(8, refine_workers),
+            )
+    with timed(work_dir, "packing"):
+        pack_meta = build_vlm_pack(
+            work_dir,
             recs,
             fps=fps,
-            json_paths=json_paths,
-            skip_if_present=not force_refine,
+            refine_summary=refine_summary,
+            max_chunk_s=max_chunk_s,
+            overlap_s=overlap_s,
+            enable_chunking=enable_chunking,
+            fixed_chunks=fixed_chunks,
+            input_source=raw_dir or images_dir or video_path,
         )
-    pack_meta = build_vlm_pack(
-        work_dir,
-        recs,
-        fps=fps,
-        refine_summary=refine_summary,
-        max_chunk_s=max_chunk_s,
-        overlap_s=overlap_s,
-        enable_chunking=enable_chunking,
-        fixed_chunks=fixed_chunks,
-        input_source=raw_dir or images_dir or video_path,
-    )
     pack_meta["total_elapsed_s"] = round(time.perf_counter() - t0, 2)
     return pack_meta
 
@@ -959,6 +1096,8 @@ def main() -> None:
     ap.add_argument("--frame-end", type=int, default=None)
     ap.add_argument("--fps", type=float, help="Defaults to video average, or 25 for images and raw records")
     ap.add_argument("--device", type=str, default="cuda:0")
+    ap.add_argument("--inference-devices", help="Use auto for all visible GPUs or list devices, e.g. cuda:0,cuda:1. Overrides --device.")
+    ap.add_argument("--refine-workers", type=int, help="CPU worker budget for PnLCalib, moving-camera and ball fits (default auto, 1 serial).")
     ap.add_argument("--issia-ball-height-dir", type=Path, default=None, help="Optional ISSIA BallHeightHead ensemble dir.")
     ap.add_argument("--skip-method1", action="store_true")
     ap.add_argument("--skip-method2", action="store_true")
@@ -978,6 +1117,8 @@ def main() -> None:
         frame_end=args.frame_end,
         fps=args.fps,
         device=args.device,
+        inference_devices=args.inference_devices,
+        refine_workers=args.refine_workers,
         issia_ball_height_dir=args.issia_ball_height_dir,
         skip_method1=args.skip_method1,
         skip_method2=args.skip_method2,

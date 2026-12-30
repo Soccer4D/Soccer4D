@@ -8,6 +8,10 @@ description: >-
 
 # Soccer 3D reconstruction
 
+## Default request
+
+A short video path, or a numbered image directory with its original frame rate, is enough. Use the whole supplied clip unless a range was requested. In Chat, handle planning, frame-by-frame comparisons of selected players, up to two joint corrections, final verification, saving the review bundle and opening a local preview. Report unresolved issues. Respect any narrower request. Choose the working Python environment and a fresh output directory. Identify the tracks from the initial solve. Keep machine-specific settings out of the prompt.
+
 ## Rules for both entry points
 
 - Keep each new reconstruction in its own work directory. Do not overwrite locked predictions.
@@ -38,7 +42,7 @@ Check `review_run.json`, all `checked_files` and `different_files`, then go to Q
 
 Run commands from the repository root. Set `W` to a clean output directory, `FPS` to the source rate and `P` to the soccer environment's Python.
 
-An explicit `--fps` takes priority. If omitted, preprocessing and the API read the average rate for `--video` and default to 25 fps for `--images-dir` or `--raw-dir`. The Chat reconstruction stage inherits the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted. Verify that rate before fitting.
+An explicit `--fps` takes priority. For `--video`, preprocessing and the API can read the average rate from the video. Supply the actual rate for `--images-dir` and `--raw-dir`. The Chat reconstruction stage inherits the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted. Verify that rate before fitting.
 
 ```bash
 export PYTHONPATH=.
@@ -52,6 +56,7 @@ FPS=25
 ```
 
 - For images without inference JSONs use `--images-dir <DIR>`. For a video use `--video <FILE>`. For raw ISSIA images with a BallHeightHead ensemble add `--issia-ball-height-dir <ENSEMBLE_DIR>`.
+- For multi-GPU allocations, use `--inference-devices auto` during preprocessing to use all assigned GPUs. Adjust worker counts only when needed. See [parallel execution and timing](../../../docs/GUIDE.md#parallel-execution-and-timing).
 - Default planning windows are balanced around 4.5 s with 1 s overlap. For exactly 6 s and 1 s overlap add `--max-chunk-s 6 --chunk-overlap-s 1 --fixed-chunks` to preprocessing or the API command. At 25 fps that gives 150 frames, a 125-frame step and 25 shared frames. Trim only the final window.
 - Stage 0 runs the necessary perception, PnLCalib, pitch-line refinement, subpixel ball centering and global player tracking. Static camera refinement checks radial distortion against held-out chalk and image edges. Inspect `refine_summary.method1` in `vlm_pack/pack_meta.json` for provenance. `k1=0` can be a valid pinhole choice. Legacy camera blocks are recomputed. Use `--force-refine` to explicitly redo both refinements.
 
@@ -98,7 +103,7 @@ Use the following command for the initial build. To apply a correction add `--re
 
 Use the shared runner for every new Chat reconstruction. Keep the initial build in `W` and put the reviewed result in a new `V`. Include any requested export flags on this command.
 
-For both Chat and API, identify requested players in the initial tracks and add `--review-actor ID` once per source track for continuous side and rear views. Repeat these flags on resume. By default the runner selects up to two short sequences per window plus priority alert peaks. Recheck past gait edits. Keep to the user's correction limit across resumes, even if alerts remain.
+For both Chat and API, identify requested players in the initial tracks and pass their source IDs together, for example `--review-actor p7,p12`, for continuous side and rear views. Repeat these flags on resume. By default the runner selects up to two short sequences per window plus priority alert peaks. Recheck past gait edits. Keep to the user's correction limit across resumes, even if alerts remain.
 
 ```bash
 V="${W}_reviewed"
@@ -106,7 +111,11 @@ V="${W}_reviewed"
   --review-base "$W" --work-dir "$V" --review-window 60 --review-rounds 2 --review-steps 260
 ```
 
-While `$V/review_requests/pending.json` exists, **the Chat agent** processes each pending window. Do not delegate this work to the user or substitute mock replies. Run the identical command after each batch until all requests are complete. The same [review schema](../../../soccer_recon/reconstruction/review_schema.py) and [pose checks](../../../soccer_recon/reconstruction/review_actions.py) govern both entry points.
+Combine supported changes in the first fit, checking adjacent frames around contacts. With a one-correction request, use `--review-rounds 1` and verify the resulting render without further edits. By default allow up to two corrections. End the review when the verified scene is unchanged.
+
+When possible, run this command in the background with `--wait-for-replies 1200`. Inspect each window as its `ready.json` appears. Process independent windows concurrently. Write replies via a temporary file and rename it to `reply.json` in the same directory. The runner continues automatically as each batch finishes. Never run two instances on the same work directory.
+
+While `$V/review_requests/pending.json` exists, **the Chat agent** processes each pending window. Do not delegate this work to the user or substitute mock replies. If the runner exited, repeat the identical command after each batch until all requests are complete. The same [review schema](../../../soccer_recon/reconstruction/review_schema.py) and [pose checks](../../../soccer_recon/reconstruction/review_actions.py) govern both entry points.
 
 1. Read `system.txt`, `prompt.txt` and `brief.json`. Inspect `comparison.jpg`, `pose.jpg`, `ball.jpg`, `actors.jpg` and **all** `pose_sequence_*.jpg` and `gait_sequence_*.jpg` pages in order. Compare source, skeleton, original-camera WebGL and paired head crops frame by frame. Follow the selected players through ordinary running, contacts, saves, overlaps and the end of the action. Inspect transitions across windows and re-establish identity after cuts or gaps.
 2. Check head direction against the chin, ears, hairline and shoulders. Track anatomical left and right through the swing, planted foot and follow-through. Verify which arm is behind the torso. Inspect any warnings about head tilt, sudden turns or possible left/right swaps against the source. Avoid inferring head direction from running direction, the ball or a small 2D error.
@@ -127,12 +136,10 @@ Inspect the final QA images, `qa/pose_audit.json` and `pose_audit` in `review_ru
 When asked for API execution, run the single command below in place of the Chat stages. The API uses the same schema, merge, motion checks, optional review patch and renderer. Use the requested profile. `--provider mock` tests the code offline with heuristic plans. Never present mock output as a live model evaluation.
 
 ```bash
-"$P" -m soccer_recon.reconstruction.run_api_reconstruction --model-name <PROFILE> \
-  --raw-dir <JPG_AND_JSON_DIR> --frame-start <START> --frame-end <END> --fps "$FPS" --work-dir "$W" \
-  --visual-review --review-window 60 --review-rounds 2 --review-steps 260
+python scripts/api_reconstruct.py --video clip.mp4 --preview
 ```
 
-Use `--images-dir` or `--video` for raw sources. Apply the same [actor selection and gait checks](visual-review.md#review-locomotion) as in Chat. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. Use only the authorized model and budget. Each `--visual-review` round uses one request per window, including all pose and gait pages. Selecting more tracks with `--review-actor` can raise image token costs. If the last round changes the fit, budget one further request per window with pose targets. For 100 frames at default settings, two full rounds use four requests plus up to two for verification. Planning, conditional physics checks, detail requests and retries count separately.
+The script enables visual review, prints the new work directory and serves the preview until interrupted. Use `--images-dir frames --fps 50` with the actual source and rate for numbered images. Add `--frame-start` and `--frame-end` for an inclusive range. Use `--work-dir "$W"` to select a specific output directory. Omit `--preview` for batch runs. Apply the same [actor selection and gait checks](visual-review.md#review-locomotion) as in Chat. The initial conditional physics review adds at most one model request. `--no-reflection` affects only that request. Use only the authorized model and budget. Each `--visual-review` round uses one request per window, including all pose and gait pages. Selecting more tracks with `--review-actor` can raise image token costs. If the last round changes the fit, budget one further request per window with pose targets. For 100 frames at default settings, two full rounds use four requests plus up to two for verification. Planning, conditional physics checks, detail requests and retries count separately.
 
 The initial solve goes in `$W/initial`, the reviewed output in `$W/web`. Resume an interrupted visual pass with `--review-base "$W/initial" --work-dir "$W"`, the same settings and no raw input flags. Use a fresh directory if the review protocol or prompts have changed. Check `api_usage.json` and any `reflection_reply.txt`. With `--reuse-preprocess`, the frame range, fps, chunk settings and versioned camera cache must match. `--force-refine` takes precedence.
 

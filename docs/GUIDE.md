@@ -4,12 +4,12 @@ Follow the [quick start](../README.md#quick-start) to install Soccer4D and downl
 
 These examples use frames 0–99 of a 25 fps video, a four-second sequence including both endpoints. Replace `/path/to/clip.mp4`, the frame range and the frame rate with your own values. Check each video's timestamps, frame count and duration before setting `--fps`. Preserve fractional rates and document any resampling of variable-rate footage. Use a fresh output directory for each new run.
 
-An explicit `--fps` takes priority. If you omit it, preprocessing and the API read the video's average frame rate for `--video` and use 25 fps for `--images-dir` or `--raw-dir`. In Chat, `scripts/reconstruct.py` uses the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted.
+An explicit `--fps` takes priority. Video input defaults to the average frame rate of the video stream. Supply the original frame rate when using numbered images or raw records with `scripts/api_reconstruct.py`. The underlying Python modules retain the 25 fps fallback for these inputs. In Chat, `scripts/reconstruct.py` uses the rate from `vlm_pack/pack_meta.json` when `--fps` is omitted.
 
 | Goal | Where to start |
 | --- | --- |
 | Reconstruct your first clip | Use the [workspace Skill](../.agents/skills/soccer-3d-reconstruction/SKILL.md) in Chat. |
-| Process clips with a vision model | Run `scripts/api_reconstruct.py` with `--visual-review`. |
+| Process clips with a vision model | Run `python scripts/api_reconstruct.py --video clip.mp4 --preview`. |
 | Test the local pipeline without calling a remote model | Run the [local smoke test](#local-smoke-test) with the required models and assets. |
 | Resume a review or reproduce a saved result | Follow the [review and reproduction guide](VISUAL_REVIEW.md). |
 
@@ -68,7 +68,7 @@ Create a working copy of the configuration. The command preserves an existing fi
 cp -n configs/vlm_api_config.example.yaml configs/vlm_api_config.yaml
 ```
 
-In `configs/vlm_api_config.yaml`, set the model, endpoint and API mode under `models.example`. The argument `--model-name example` selects that configuration entry. Supply credentials through environment variables such as `OPENAI_API_KEY`. Send images only to a service authorized to process them. Provider charges may apply.
+In `configs/vlm_api_config.yaml`, set the model, endpoint and API mode under `models.example`. The script reads `default_model` unless you pass `--model-name` to select a different profile. Supply credentials through environment variables such as `OPENAI_API_KEY`. Send images only to a service authorized to process them. Provider charges may apply.
 
 | Service | `provider` | Settings |
 | --- | --- | --- |
@@ -80,21 +80,37 @@ When switching services, select the complete profile for that provider. Overridi
 
 ### Run an API reconstruction
 
+For the whole video, run `python scripts/api_reconstruct.py --video clip.mp4 --preview`. Each new run gets its own directory under `outputs/`. For a specific range and output path, use the following command.
+
 ```bash
-python scripts/api_reconstruct.py \
-  --config configs/vlm_api_config.yaml --model-name example \
-  --video /path/to/clip.mp4 --frame-start 0 --frame-end 99 --fps 25 \
-  --work-dir outputs/clip --visual-review \
-  --review-window 60 --review-rounds 2 --review-steps 260
+python scripts/api_reconstruct.py --video /path/to/clip.mp4 \
+  --frame-start 0 --frame-end 99 --work-dir outputs/clip --preview
 ```
 
-Omitting `--visual-review` produces only the initial reconstruction. The `--no-reflection` flag skips the conditional physics check of the initial plan. If a run stops during visual review, [resume the existing review](VISUAL_REVIEW.md#resume-an-interrupted-api-review) to keep completed windows.
+To reconstruct numbered images, use `--images-dir /path/to/frames --fps 50` with your actual frame rate in place of `--video`. The preview runs on a free localhost port until you press `Ctrl+C`. Omit `--preview` to exit after export. Use `--help` for basic examples and `--help-all` for every option.
+
+**Upgrading an existing script?** Visual review now runs by default in `scripts/api_reconstruct.py` and can add billable requests. Add `--no-visual-review` for the initial solve only. The lower-level `python -m soccer_recon.reconstruction.run_api_reconstruction` continues to require `--work-dir` and enables review only with `--visual-review`. The `--no-reflection` flag skips the conditional physics check of the initial plan. [Resume an interrupted review](VISUAL_REVIEW.md#resume-an-interrupted-api-review) to keep completed windows.
 
 For this 100-frame example, two full correction rounds use four review requests. A round with no changes ends review early. If the last round changes the fit, one read-only pass checks the new render in windows with pose targets, adding up to two requests. All image pages for a window travel together and can increase image token costs. Budget separately for planning, conditional physics checks, detail requests and retries. Check `api_usage.json` for actual calls.
 
+## Parallel execution and timing
+
+The API script uses the GPUs assigned via `CUDA_VISIBLE_DEVICES`. Otherwise it defaults to `cuda:0`. On both the API and Chat preprocessing commands, `--inference-devices auto` uses every visible GPU. Select specific GPUs with `--inference-devices cuda:0,cuda:1` or a single GPU with `--device cuda:0`. Whole inference batches are distributed across devices, then merged in source order before temporal height estimation and tracking. Independent camera fits use an automatic CPU worker budget. Set `--refine-workers 1` for serial fitting.
+
+Each review window can start as soon as its images are ready. Limit simultaneous API calls with `--api-concurrency` (default 12). Choose a value within your provider's limits. The agent can also [process Chat windows as they arrive](VISUAL_REVIEW.md#review-an-initial-reconstruction-in-chat).
+
+To measure a run, pass the API work directory or both the initial and reviewed Chat directories.
+
+```bash
+python -m soccer_recon.reconstruction.latency outputs/clip
+python -m soccer_recon.reconstruction.latency outputs/chat_clip outputs/chat_clip_reviewed
+```
+
+The report reads `latency.jsonl` and any `api_usage.json`. The `wall_s` interval runs from the first recorded start to the last recorded end, including waits between commands. It excludes startup before the first measurement and time spent serving the preview. Stages can overlap. The `measured_union_s` total counts each overlapping interval once. The `model_lower_bound_s` estimate sums the longest call per dependent stage and excludes extra queueing.
+
 ## Review walking and running in Chat or API
 
-Both entry points select up to two short sequences per window and additional alert peaks by default. For continuous coverage of specific players, append `--review-actor p7 --review-actor p12` to the Chat visual review command or the API command with `--visual-review`. Replace the examples with the initial track IDs and keep the same flags when resuming. Additional tracks can increase the number of image pages and API costs.
+Both entry points select up to two short sequences per window and additional alert peaks by default. For continuous coverage of specific players, append `--review-actor p7,p12` to the Chat visual review or API command. Repeating `--review-actor` also works. Replace the examples with the initial track IDs and keep the same flags when resuming. Additional tracks can increase the number of image pages and API costs.
 
 Each `gait_sequence_*.jpg` group shows one player at one source frame in five panels. Start with the original footage, then compare the projected skeleton and the broadcast, side and rear WebGL views. Check the support foot, push-off, recovery and arm swing across consecutive frames. Use the side and rear renders to investigate apparent leg crossings. The source footage provides the evidence for any correction. See [gait checks and edits](VISUAL_REVIEW.md#review-walking-running-and-ball-contact) for examples.
 
@@ -130,7 +146,7 @@ Each `gait_sequence_*.jpg` group shows one player at one source frame in five pa
 
 ## Output files
 
-Paths below are relative to `outputs/clip/` in the API example with visual review enabled. The Chat examples keep the initial and reviewed versions in `outputs/chat_clip/` and `outputs/chat_clip_reviewed/`. Without `--visual-review`, the API writes the initial replay directly to the work directory and creates no review records.
+Paths below are relative to `outputs/clip/` in the API example with visual review enabled. The Chat examples keep the initial and reviewed versions in `outputs/chat_clip/` and `outputs/chat_clip_reviewed/`. With `--no-visual-review`, the API script writes the initial replay directly to the work directory and creates no review records.
 
 | Path | Contents |
 | --- | --- |

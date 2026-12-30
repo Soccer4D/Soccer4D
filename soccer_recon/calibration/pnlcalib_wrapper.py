@@ -415,6 +415,79 @@ def classify_legacy_camera_record(old_rec: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+@torch.inference_mode()
+def _solve_landmarks(landmarks, pnlcalib_dir, kp_threshold, line_threshold, pnl_refine, qc_mode, include_diagnostics):
+    """CPU-only camera voting and QC. No weights or frame pixels cross the process boundary."""
+    _ensure_pnlcalib_on_path(pnlcalib_dir)
+    from utils.utils_calib import FramebyFrameCalib
+    from utils.utils_heatmap import complete_keypoints, coords_to_dict
+
+    keypoints, lines, orig_whs, w, h = landmarks
+    kp_coords, line_coords = torch.from_numpy(keypoints), torch.from_numpy(lines)
+    kp_dicts = coords_to_dict(kp_coords, threshold=kp_threshold)
+    lines_dicts = coords_to_dict(line_coords, threshold=line_threshold)
+
+    results: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = []
+    for i, (ow, oh) in enumerate(orig_whs):
+        kp_d, ln_d = complete_keypoints(kp_dicts[i], lines_dicts[i], w=w, h=h, normalize=True)
+        cam = FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
+        cam.update(copy.deepcopy(kp_d), copy.deepcopy(ln_d))
+        final_params = cam.heuristic_voting(refine_lines=pnl_refine)
+        rec = evaluate_pnlcalib_qc(
+            final_params,
+            (ow, oh),
+            kp_subset_full=cam.subsets.get("full", {}),
+            lines_dict_denorm=cam.lines_dict,
+            pnlcalib_dir=pnlcalib_dir,
+            qc_mode=qc_mode,
+            include_diagnostics=include_diagnostics,
+        )
+        # If line refinement diverged into an ill-conditioned/failed camera, retry pure PnP on a fresh calib instance
+        if pnl_refine and rec["camera_status"] in ("ill_conditioned", "failed"):
+            cam_fb = FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
+            cam_fb.update(copy.deepcopy(kp_d), copy.deepcopy(ln_d))
+            fb_params = cam_fb.heuristic_voting(refine_lines=False)
+            fb_rec = evaluate_pnlcalib_qc(
+                fb_params,
+                (ow, oh),
+                kp_subset_full=cam_fb.subsets.get("full", {}),
+                lines_dict_denorm=cam_fb.lines_dict,
+                pnlcalib_dir=pnlcalib_dir,
+                qc_mode=qc_mode,
+                include_diagnostics=include_diagnostics,
+            )
+            if fb_rec["camera_valid"]:
+                final_params, rec = fb_params, fb_rec
+        # Adaptive fallback when default high line_threshold (0.7867) yields insufficient line/kp support
+        # on softer-contrast stadium footage (reuses existing heatmaps; enforces identical 17-item QC).
+        if not rec["camera_valid"]:
+            for fb_lt, fb_kt in ((0.50, kp_threshold), (0.40, min(kp_threshold, 0.25))):
+                if fb_lt >= line_threshold - 1e-6 and fb_kt >= kp_threshold - 1e-6:
+                    continue
+                kp_fb_d = coords_to_dict(kp_coords[i : i + 1], threshold=fb_kt)[0]
+                ln_fb_d = coords_to_dict(line_coords[i : i + 1], threshold=fb_lt)[0]
+                if not ln_fb_d:
+                    continue
+                kp_c_fb, ln_c_fb = complete_keypoints(kp_fb_d, ln_fb_d, w=w, h=h, normalize=True)
+                cam_fb2 = FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
+                cam_fb2.update(copy.deepcopy(kp_c_fb), copy.deepcopy(ln_c_fb))
+                fb2_params = cam_fb2.heuristic_voting(refine_lines=pnl_refine)
+                fb2_rec = evaluate_pnlcalib_qc(
+                    fb2_params,
+                    (ow, oh),
+                    kp_subset_full=cam_fb2.subsets.get("full", {}),
+                    lines_dict_denorm=cam_fb2.lines_dict,
+                    pnlcalib_dir=pnlcalib_dir,
+                    qc_mode=qc_mode,
+                    include_diagnostics=include_diagnostics,
+                )
+                if fb2_rec["camera_valid"]:
+                    final_params, rec = fb2_params, fb2_rec
+                    break
+        results.append((rec, final_params))
+    return results
+
+
 class PnLCalibEstimator:
     """Reusable GPU PnLCalib camera calibration estimator with 17-item QC."""
 
@@ -447,19 +520,13 @@ class PnLCalibEstimator:
         _ensure_pnlcalib_on_path(self.pnlcalib_dir)
         from model.cls_hrnet import get_cls_net
         from model.cls_hrnet_l import get_cls_net as get_cls_net_l
-        from utils.utils_calib import FramebyFrameCalib
         from utils.utils_heatmap import (
-            complete_keypoints,
-            coords_to_dict,
             get_keypoints_from_heatmap_batch_maxpool,
             get_keypoints_from_heatmap_batch_maxpool_l,
         )
 
-        self._FramebyFrameCalib = FramebyFrameCalib
         self._get_kp = get_keypoints_from_heatmap_batch_maxpool
         self._get_line = get_keypoints_from_heatmap_batch_maxpool_l
-        self._complete_kp = complete_keypoints
-        self._coords_to_dict = coords_to_dict
 
         cfg_kp = yaml.safe_load((self.pnlcalib_dir / "config/hrnetv2_w48.yaml").read_text(encoding="utf-8"))
         cfg_line = yaml.safe_load((self.pnlcalib_dir / "config/hrnetv2_w48_l.yaml").read_text(encoding="utf-8"))
@@ -484,6 +551,19 @@ class PnLCalibEstimator:
         """Run batched GPU HRNetv2-W48 + per-frame PnLCalib + 17-item QC on a list of BGR images."""
         if not bgr_list:
             return []
+        return _solve_landmarks(self._landmarks(bgr_list), *self._solver_options(), include_diagnostics)
+
+    def _solver_options(self):
+        return self.pnlcalib_dir, self.kp_threshold, self.line_threshold, self.pnl_refine, self.qc_mode
+
+    def estimate_sequence(self, bgr_list, executor):
+        """Overlap geometry with the next full-precision, single-image heatmap pass."""
+        jobs = [executor.submit(_solve_landmarks, self._landmarks([im]), *self._solver_options(), False)
+                for im in bgr_list]
+        return [job.result()[0][0] for job in jobs]
+
+    @torch.inference_mode()
+    def _landmarks(self, bgr_list):
         tensors = []
         orig_whs: List[Tuple[int, int]] = []
         for image_bgr in bgr_list:
@@ -513,68 +593,7 @@ class PnLCalibEstimator:
 
         kp_coords = self._get_kp(hm_kp[:, :-1, :, :])
         line_coords = self._get_line(hm_line[:, :-1, :, :])
-        kp_dicts = self._coords_to_dict(kp_coords, threshold=self.kp_threshold)
-        lines_dicts = self._coords_to_dict(line_coords, threshold=self.line_threshold)
-
-        results: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = []
-        for i, (ow, oh) in enumerate(orig_whs):
-            kp_d, ln_d = self._complete_kp(kp_dicts[i], lines_dicts[i], w=w, h=h, normalize=True)
-            cam = self._FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
-            cam.update(copy.deepcopy(kp_d), copy.deepcopy(ln_d))
-            final_params = cam.heuristic_voting(refine_lines=self.pnl_refine)
-            rec = evaluate_pnlcalib_qc(
-                final_params,
-                (ow, oh),
-                kp_subset_full=cam.subsets.get("full", {}),
-                lines_dict_denorm=cam.lines_dict,
-                pnlcalib_dir=self.pnlcalib_dir,
-                qc_mode=self.qc_mode,
-                include_diagnostics=include_diagnostics,
-            )
-            # If line refinement diverged into an ill-conditioned/failed camera, retry pure PnP on a fresh calib instance
-            if self.pnl_refine and rec["camera_status"] in ("ill_conditioned", "failed"):
-                cam_fb = self._FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
-                cam_fb.update(copy.deepcopy(kp_d), copy.deepcopy(ln_d))
-                fb_params = cam_fb.heuristic_voting(refine_lines=False)
-                fb_rec = evaluate_pnlcalib_qc(
-                    fb_params,
-                    (ow, oh),
-                    kp_subset_full=cam_fb.subsets.get("full", {}),
-                    lines_dict_denorm=cam_fb.lines_dict,
-                    pnlcalib_dir=self.pnlcalib_dir,
-                    qc_mode=self.qc_mode,
-                    include_diagnostics=include_diagnostics,
-                )
-                if fb_rec["camera_valid"]:
-                    final_params, rec = fb_params, fb_rec
-            # Adaptive fallback when default high line_threshold (0.7867) yields insufficient line/kp support
-            # on softer-contrast stadium footage (reuses existing heatmaps; enforces identical 17-item QC).
-            if not rec["camera_valid"]:
-                for fb_lt, fb_kt in ((0.50, self.kp_threshold), (0.40, min(self.kp_threshold, 0.25))):
-                    if fb_lt >= self.line_threshold - 1e-6 and fb_kt >= self.kp_threshold - 1e-6:
-                        continue
-                    kp_fb_d = self._coords_to_dict(kp_coords[i : i + 1], threshold=fb_kt)[0]
-                    ln_fb_d = self._coords_to_dict(line_coords[i : i + 1], threshold=fb_lt)[0]
-                    if not ln_fb_d:
-                        continue
-                    kp_c_fb, ln_c_fb = self._complete_kp(kp_fb_d, ln_fb_d, w=w, h=h, normalize=True)
-                    cam_fb2 = self._FramebyFrameCalib(iwidth=ow, iheight=oh, denormalize=True)
-                    cam_fb2.update(copy.deepcopy(kp_c_fb), copy.deepcopy(ln_c_fb))
-                    fb2_params = cam_fb2.heuristic_voting(refine_lines=self.pnl_refine)
-                    fb2_rec = evaluate_pnlcalib_qc(
-                        fb2_params,
-                        (ow, oh),
-                        kp_subset_full=cam_fb2.subsets.get("full", {}),
-                        lines_dict_denorm=cam_fb2.lines_dict,
-                        pnlcalib_dir=self.pnlcalib_dir,
-                        qc_mode=self.qc_mode,
-                        include_diagnostics=include_diagnostics,
-                    )
-                    if fb2_rec["camera_valid"]:
-                        final_params, rec = fb2_params, fb2_rec
-                        break
-            results.append((rec, final_params))
-        return results
+        return kp_coords.numpy(), line_coords.numpy(), orig_whs, w, h
 
     @torch.inference_mode()
     def estimate_bgr(

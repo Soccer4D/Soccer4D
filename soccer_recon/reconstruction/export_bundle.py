@@ -356,21 +356,18 @@ def _make_goals_mesh() -> Tuple[Tuple[np.ndarray, np.ndarray, np.ndarray], Tuple
     )
 
 
-def _quat_from_z_to_vec(v: np.ndarray) -> np.ndarray:
-    """Return xyzw quaternion rotating local +Z `[0,0,1]` onto unit vector `v`."""
-    L = float(np.linalg.norm(v))
-    if L < 1e-6:
-        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-    u = v / L
-    dot = float(u[2])
-    if dot > 0.99999:
-        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float32)
-    if dot < -0.99999:
-        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
-    # cross([0,0,1], u) = [-u_y, u_x, 0]
-    q = np.array([-u[1], u[0], 0.0, 1.0 + dot], dtype=np.float64)
-    q /= np.linalg.norm(q)
-    return q.astype(np.float32)
+def _row_norm(vectors: np.ndarray) -> np.ndarray:
+    """Row-wise scalar dot products, preserving the per-bone norm reduction order."""
+    return np.sqrt((vectors[:, None, :] @ vectors[:, :, None])[:, 0, 0])
+
+
+def _bone_quaternions(vectors: np.ndarray, lengths: np.ndarray) -> np.ndarray:
+    """Rotate local +Z to non-zero vectors, keeping the viewer's pole conventions."""
+    u = vectors / lengths[:, None]
+    q = np.column_stack((-u[:, 1], u[:, 0], np.zeros(len(u)), 1.0 + u[:, 2]))
+    q[u[:, 2] > 0.99999] = [0, 0, 0, 1]
+    q[u[:, 2] < -0.99999] = [1, 0, 0, 0]
+    return (q / _row_norm(q)[:, None]).astype(np.float32)
 
 
 def export_scene_glb(
@@ -663,16 +660,24 @@ def export_scene_glb(
             if "head" in jnts:
                 hd_tr[fi] = np.asarray(jnts["head"], dtype=np.float32)
                 hd_sc[fi] = [1.0, 1.0, 1.0]
-            for pname, ja, jb, _ in bone_specs:
-                if ja in jnts and jb in jnts:
-                    pa = np.asarray(jnts[ja], dtype=np.float64)
-                    pb = np.asarray(jnts[jb], dtype=np.float64)
-                    vec = pb - pa
-                    L = float(np.linalg.norm(vec))
-                    if L > 0.02:
-                        part_tr[pname][fi] = pa.astype(np.float32)
-                        part_rot[pname][fi] = _quat_from_z_to_vec(vec)
-                        part_sc[pname][fi] = [1.0, 1.0, L]
+
+        # The same joint pair can be evaluated for all observed frames at once.
+        # Absent or degenerate bones keep the default hidden transform.
+        joints = [(fi, pl.get("joints") or {}) for fi, pl in fmap.items()]
+        for pname, ja, jb, _ in bone_specs:
+            pairs = [(fi, j[ja], j[jb]) for fi, j in joints if ja in j and jb in j]
+            if not pairs:
+                continue
+            indices, starts, ends = zip(*pairs)
+            pa = np.asarray(starts, dtype=np.float64)
+            vec = np.asarray(ends, dtype=np.float64) - pa
+            lengths = _row_norm(vec)
+            mask = lengths > 0.02
+            rows = np.asarray(indices)[mask]
+            part_tr[pname][rows] = pa[mask]
+            part_rot[pname][rows] = _bone_quaternions(vec[mask], lengths[mask])
+            part_sc[pname][rows, :2] = 1.0
+            part_sc[pname][rows, 2] = lengths[mask]
 
         actor_children: List[int] = []
         # Shadow node

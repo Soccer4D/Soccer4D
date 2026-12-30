@@ -179,11 +179,19 @@ def stride_masks(
     return Stride(forward, confidence, arm, plant, swing, np.asarray(pairs, int).reshape(-1, 2))
 
 
-def leg_clearance_loss(j):
+def leg_clearance_constants(like):
+    """Create immutable indices and sphere radii once per fit, on the same device."""
+    indices = like.new_tensor([1, 4, 7, 10, 2, 5, 8, 11], dtype=torch.long)
+    radius = like.new_tensor([0.085, 0.078, 0.076, 0.069, 0.064, 0.055, 0.058, 0.063, 0.057])
+    return indices, radius[:, None] + radius[None, :]
+
+
+def leg_clearance_loss(j, constants=None):
     """Discourage interpenetration even during a save or kick, with no left/right ordering."""
     if len(j) == 0:
         return j.sum()
-    legs = j[:, [1, 4, 7, 10, 2, 5, 8, 11]].reshape(len(j), 2, 4, 3)
+    indices, radii = constants if constants is not None else leg_clearance_constants(j)
+    legs = j[:, indices].reshape(len(j), 2, 4, 3)
     hip, knee, ankle, toe = legs.unbind(2)
     points = torch.stack(
         (
@@ -201,9 +209,8 @@ def leg_clearance_loss(j):
     )
     # Conservative sphere radii on the fixed adult template, in metres. Ignore
     # the joined shorts. Only the deepest overlap per actor contributes.
-    radius = j.new_tensor([0.085, 0.078, 0.076, 0.069, 0.064, 0.055, 0.058, 0.063, 0.057])
     gap = (points[:, 0, :, None] - points[:, 1, None, :]).norm(dim=-1)
-    overlap = radius[:, None] + radius[None, :] - gap
+    overlap = radii - gap
     return (overlap[:, 2:].amax((1, 2)).maximum(overlap[:, :, 2:].amax((1, 2))).relu() / 0.015).square().sum()
 
 

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
@@ -214,37 +215,45 @@ def refine_sequence_ball_centers(
     *,
     bg_bgr: Optional[np.ndarray] = None,
     max_shift_px: float = 12.0,
+    workers: int = 1,
 ) -> Dict[str, Any]:
     """Run Method 2 subpixel ball center refinement across an entire frame sequence."""
     t0 = time.perf_counter()
     per_frame: Dict[int, Dict[str, Any]] = {}
     shifts_u: List[float] = []
     shifts_v: List[float] = []
-    n_det = 0
     n_acc = 0
 
-    for rec, img_p in zip(records, image_paths):
-        fid = int(rec["frame_id"])
-        b = rec.get("ball")
-        if not b or not b.get("bbox_xyxy"):
-            continue
-        n_det += 1
+    def measure(item):
+        rec, img_p = item
         im = cv2.imread(str(img_p), cv2.IMREAD_COLOR)
         if im is None:
-            continue
+            return None
         # IMPORTANT: Only treat person detections (player/goalkeeper/referee) as player_boxes, NEVER ball itself!
         p_boxes = [
             o["bbox_xyxy"] for o in rec.get("objects", [])
             if o.get("bbox_xyxy") and str(o.get("cls", "")).lower() != "ball"
         ]
-        r = refine_ball_center_subpixel(
+        return refine_ball_center_subpixel(
             im,
-            b["bbox_xyxy"],
+            rec["ball"]["bbox_xyxy"],
             bg_bgr=bg_bgr,
             player_boxes_xyxy=p_boxes,
             max_shift_px=max_shift_px,
         )
-        per_frame[fid] = r
+
+    detections = [(rec, path) for rec, path in zip(records, image_paths)
+                  if (rec.get("ball") or {}).get("bbox_xyxy")]
+    n_det = len(detections)
+    if workers > 1 and n_det > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(measure, detections))
+    else:
+        results = map(measure, detections)
+    for (rec, _), r in zip(detections, results):
+        if r is None:
+            continue
+        per_frame[int(rec["frame_id"])] = r
         if r["accepted"]:
             n_acc += 1
             shifts_u.append(r["shift_px"][0])

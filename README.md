@@ -40,7 +40,7 @@ python -c "import torch, torchvision; print(torch.__version__, torchvision.__ver
 python -m playwright install chromium
 ```
 
-Run the remaining commands from the repository root. Inference defaults to `cuda:0`. Visual review needs Chromium with WebGL2. MP4 export requires FFmpeg with `libx264`.
+Run the remaining commands from the repository root. Visual review needs Chromium with WebGL2. MP4 export requires FFmpeg with `libx264`.
 
 ### 2. Download the reconstruction assets
 
@@ -95,18 +95,18 @@ Choose one of two entry points—both share the same calibration, perception, ph
 
 #### Option A: In Chat (recommended)
 
-Open the repository with an agent that can inspect images and run commands. Fill in the video path, first frame, last frame and original frame rate, then send the prompt.
+Open the repository with an agent that can inspect images and run commands. Send a short request with the path to your clip.
 
-> Follow the `soccer-3d-reconstruction` Skill to reconstruct a 3D soccer scene from frame `<start>` through frame `<end>` of `<video or frame directory>` at `<fps>` fps. Compare the footage, skeletons and broadcast-camera renders frame by frame for the selected players. Check head direction, left and right limbs, contacts and occlusion. Run up to two correction rounds, verify the final poses, report unresolved issues, save the review bundle and start a local web preview.
+> Use the `soccer-3d-reconstruction` Skill to reconstruct `clip.mp4`, review player motion and ball contacts, save the review bundle and open a local preview.
 
 <details>
 <summary>Chinese prompt</summary>
 
-> 请按照 `soccer-3d-reconstruction` Skill 重建 `<视频或帧目录>` 第 `<起始帧>` 到 `<结束帧>` 帧（`<fps>` fps）的 3D 足球场景。对重点球员逐帧比较原画、骨架与原机位渲染，检查头部朝向、左右肢体、触球和遮挡。最多修正两轮，验收最终动作并说明未解决的问题，保存复现包并启动本地网页预览。
+> 请按 `soccer-3d-reconstruction` 重建 `clip.mp4`，复核重点球员的动作和触球，保存复现包并打开本地预览。
 
 </details>
 
-Frame ranges include both endpoints. Video indices start at 0. For an image sequence, use the frame IDs in the filenames. For example, frames 0–99 at 25 fps cover four seconds.
+For numbered frames, give the folder and the original frame rate, such as `frames/` at 50 fps. To process part of a clip, include the first and last frame.
 
 If the agent cannot find the Skill, ask it to read [SKILL.md](.agents/skills/soccer-3d-reconstruction/SKILL.md) in the cloned repository.
 
@@ -118,19 +118,21 @@ Copy the configuration once. Set the model and endpoint in the `example` profile
 cp -n configs/vlm_api_config.example.yaml configs/vlm_api_config.yaml
 ```
 
-After configuring the provider, run the following command for the first 100 frames of a 25 fps clip. For numbered images, replace `--video /path/to/clip.mp4` with `--images-dir /path/to/frames` and adjust the frame IDs.
+For a short video, the script reads the frame rate automatically.
 
 ```bash
-python scripts/api_reconstruct.py \
-  --config configs/vlm_api_config.yaml --model-name example \
-  --video /path/to/clip.mp4 --frame-start 0 --frame-end 99 --fps 25 \
-  --work-dir outputs/clip --visual-review \
-  --review-window 60 --review-rounds 2 --review-steps 260
+python scripts/api_reconstruct.py --video clip.mp4 --preview
 ```
 
-For this 100-frame example, two full rounds take four review requests, plus up to two for final verification. Each request includes all pages for its window, so more images can increase cost. Planning, conditional physics checks, detail requests and retries count separately. See `api_usage.json` for actual calls.
+For numbered images, supply the original frame rate.
 
-The initial solve is in `outputs/clip/initial/`. The reviewed result is in `outputs/clip/web/`. To resume an interrupted review, use `--review-base outputs/clip/initial` with the same work directory and review settings, omitting the raw input and frame options.
+```bash
+python scripts/api_reconstruct.py --images-dir frames --fps 50 --preview
+```
+
+By default the script processes the entire clip. To limit it to the first 100 video frames, add `--frame-start 0 --frame-end 99`. Both endpoints count. Images use the frame numbers in their filenames.
+
+**Visual review is now on by default in this script.** Both Chat and API combine corrections in the first fit, allow a second fit when new evidence requires it and verify the final render. Use `--review-rounds 1` for one fit followed by read-only verification. For an initial reconstruction only, use `--no-visual-review`. See [API usage and costs](docs/VISUAL_REVIEW.md#estimate-api-usage).
 
 <details>
 <summary>How visual review works (both entry points)</summary>
@@ -143,12 +145,14 @@ The `pose_sequence_*.jpg` pages follow selected players frame by frame, includin
 
 ### 4. Inspect the result
 
-The agent opens a preview of your replay. Compare the original and reconstructed views, then rotate the camera to check where the foot meets the ball.
+Chat opens a preview. With `--preview`, open the local URL printed by the script and press `Ctrl+C` to stop the server. Forward that port if you are working remotely. Omit `--preview` for batch jobs.
+
+Each API run creates a fresh directory under `outputs/`. In the examples below, replace `outputs/clip` with the printed directory. Find the replay in `web/` and the saved review in `review_bundle/`. See [how to resume](docs/VISUAL_REVIEW.md#resume-an-interrupted-api-review) or [tune parallel execution](docs/GUIDE.md#parallel-execution-and-timing).
 
 <details>
 <summary>Reopen your replay and inspect the exported files</summary>
 
-To reopen it, point the server at the reviewed `web/` directory reported by the agent. For the API example above, run the command below and open [localhost:8739](http://127.0.0.1:8739/).
+Point the server at the reviewed `web/` directory and open [localhost:8739](http://127.0.0.1:8739/).
 
 ```bash
 python -m http.server 8739 --bind 127.0.0.1 --directory outputs/clip/web

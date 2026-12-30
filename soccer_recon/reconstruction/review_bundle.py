@@ -67,21 +67,24 @@ def _new_dir(path: Path):
 
 def _transfer(src: Path, names, dst: Path | None = None, expected: dict | None = None) -> dict:
     """Read once per asset. Copies are independent of subsequent source edits."""
+    paths = [(name, _relative(name)) for name in sorted(names)]
+    if dst:
+        # A mkdir per JPEG or JSON is an expensive metadata round trip on shared storage.
+        for parent in {rel.parent for _, rel in paths}:
+            (dst / parent).mkdir(parents=True, exist_ok=True)
 
-    def one(name):
-        rel = _relative(name)
+    def one(item):
+        name, rel = item
         data = (src / rel).read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if expected is not None and digest != expected[name]:
             raise ValueError(f"Review input does not match the frozen run: {src / rel}")
         if dst:
-            out = dst / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(data)
+            (dst / rel).write_bytes(data)
         return name, digest
 
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        return dict(executor.map(one, sorted(names)))
+    with ThreadPoolExecutor(max_workers=16) as executor:
+        return dict(executor.map(one, paths))
 
 
 def _clip(base: Path):
@@ -204,10 +207,11 @@ def freeze_review(base: Path, reviewed: Path, destination: Path, *, portable: bo
         source = base / "raw_jsons"
         raw_hashes = _transfer(source, images)
         # Only basenames travel with the bundle; never depend on old absolute symlink targets.
-        originals = {
-            name: {"frame_id": fid, "file": (source / name).resolve().name, "sha256": raw_hashes[name]}
-            for name, fid in images.items()
-        }
+        def original(name):
+            return name, {"frame_id": images[name], "file": (source / name).resolve().name, "sha256": raw_hashes[name]}
+
+        with ThreadPoolExecutor(max_workers=16) as executor:
+            originals = dict(executor.map(original, images))
         solution = {}
         if portable and all((reviewed / name).is_file() for name in _SOLUTION):
             import numpy as np

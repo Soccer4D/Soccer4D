@@ -10,12 +10,16 @@ import argparse
 import hashlib
 import json
 import shutil
+import tempfile
+import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from .latency import timed
 from .review_actions import (
     CHECK_PROMPT,
+    JOINT_PROMPT,
     EDIT_PROMPT,
     VERIFY_PROMPT,
     add_targets,
@@ -25,6 +29,13 @@ from .review_actions import (
 )
 from .review_bundle import freeze_review, restore_review, source_digest
 from .visual_review import export, fit, install_viewer, prepare, read, write
+
+
+def _actor_ids(value: str) -> list[str]:
+    ids = [item.strip() for item in value.split(",")]
+    if not all(ids):
+        raise argparse.ArgumentTypeError("Empty track ID. Use a single ID or a list such as p2,p7.")
+    return ids
 
 
 def add_review_arguments(parser):
@@ -51,14 +62,16 @@ def add_review_arguments(parser):
         "--review-rounds",
         type=int,
         default=2,
-        help="Maximum correction rounds. A changed final fit receives a read-only pose check.",
+        help="Maximum joint correction rounds. Use 1 for a single fit plus read-only verification.",
     )
     parser.add_argument("--review-window", type=int, default=60, help="Source frames per review window")
     parser.add_argument(
         "--review-actor",
-        action="append",
-        metavar="ID",
-        help="Prioritize an original track for continuous side and rear review. Repeat for more actors.",
+        action="extend",
+        type=_actor_ids,
+        metavar="ID[,ID...]",
+        help="Prioritize original tracks for continuous side and rear review. "
+        "Separate IDs with commas or repeat this option.",
     )
     parser.add_argument("--review-steps", type=int, help="Fitting iterations (default 260 or archived count)")
     parser.add_argument(
@@ -298,7 +311,16 @@ def _save(path: Path, value):
     tmp.replace(path)
 
 
-def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=(), actor_ids=()):
+def _precompute(base, folder):
+    """Prepare silhouette crops while rendering. Never reuse a partially written archive."""
+    cache = folder / "work"
+    with timed(folder, "measurements"), tempfile.TemporaryDirectory(dir=cache) as tmp:
+        prepare(base, Path(tmp))
+        (Path(tmp) / "measurements.npz").replace(cache / "measurements.npz")
+
+
+def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=(), actor_ids=(),
+           publish, precompute=None):
     from .review_gait import gait_report
     from .review_images import make_review_pack
 
@@ -311,7 +333,17 @@ def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=
             raise ValueError("Animation changed after visual capture. Use a fresh review directory.")
         if ids is not None and [f for row in entries for f in row["frame_ids"]] != ids:
             raise ValueError("Detail requests changed after capture. Use a fresh review directory.")
-        return [{**row, "images": [dest / p for p in row["images"]]} for row in entries]
+        packs = [{**row, "images": [dest / p for p in row["images"]]} for row in entries]
+        for pack in packs:
+            publish(pack)
+        return packs
+    # A model can finish before another browser worker fails. Bind those early
+    # replies to the exact animation and requested frames even before windows.json.
+    progress = dest / "capture.json"
+    capture = {"animation_sha256": digest, "detail_frames": ids}
+    if progress.exists() and read(progress) != capture:
+        raise ValueError("Animation or detail frames changed during capture. Use a fresh review directory.")
+    _save(progress, capture)
     focus, events = pose_focus(base, replay, previous, prior_checks)
     prior = dest.parent / "gait_audit.json"
     gait = read(prior) if ids is not None and prior.is_file() else None
@@ -319,25 +351,26 @@ def _packs(base, replay, dest, window, ids=None, *, previous=None, prior_checks=
         gait = gait_report(replay / "web", mesh=True)
         gait["animation_sha256"] = digest
         gait["reviewed_intervals"] = (previous or {}).get("pose_review", {}).get("gait", [])
-    packs = make_review_pack(
-        base,
-        replay,
-        dest,
-        frames_per_window=window,
-        frame_ids=ids,
-        dense=True,
-        focus=focus,
-        actor_ids=actor_ids or None,
-        gait=gait,
-    )
-    for pack in packs:
+    # The gait mesh checker may use fork. Start background threads only after it returns.
+    if precompute:
+        precompute()
+
+    def finish(pack):
         pack["animation_sha256"] = digest
+        # Every event belongs to one source frame, and thus to exactly one window.
         for row in pack["brief"].get("gait_alerts", []):
             events.setdefault((row["frame_id"], row["id"]), []).append(row["reason"])
         add_targets(pack, events)
         _save(pack["images"][0].parent / "brief.json", pack["brief"])
+        publish(pack)
+
+    packs = make_review_pack(
+        base, replay, dest, frames_per_window=window, frame_ids=ids, dense=True,
+        focus=focus, actor_ids=actor_ids or None, gait=gait, on_window=finish,
+    )
     _save(dest / "gait_audit.json", gait)
     _save(index, [{**p, "images": [str(i.relative_to(dest)) for i in p["images"]]} for p in packs])
+    progress.unlink(missing_ok=True)
     return packs
 
 
@@ -353,159 +386,145 @@ def _retry_prompt(base_text: str, raw: str, exc: Exception) -> str:
     )
 
 
-def _collect(
-    packs,
-    source,
-    previous,
-    request,
-    tag,
-    detail=False,
-    *,
-    final=False,
-    mock=False,
-    prior_patches=(),
-    concurrency: int = 1,
-):
-    """Expose the exact model input on disk, including for headless reviews."""
-    from .review_schema import REVIEW_SYSTEM_PROMPT, merge_reviews, review_user_prompt
+def _prompt(pack, previous, *, final, detail, joint):
+    from .review_schema import REVIEW_SYSTEM_PROMPT, review_user_prompt
 
-    prepared = []
-    missing = []
-    for idx, pack in enumerate(packs):
-        path = pack["images"][0].parent
-        text = review_user_prompt(pack, previous=None if final else previous)
-        if detail:
-            text += (
-                "\n本次是增补细图。请直接给出有依据的修订，仍不可辨认的位置保留不确定性。请勿再次请求细图。"
-            )
-        system = REVIEW_SYSTEM_PROMPT
-        if pack["brief"].get("pose_targets"):
-            system = ("" if final else system) + CHECK_PROMPT + (VERIFY_PROMPT if final else EDIT_PROMPT)
-            if final:
-                text = "仅验收实际渲染。核对原片与当前结果，按目标逐项报告。\n" + text.split("\n", 1)[1]
-        for filename, body in (("system.txt", system), ("prompt.txt", text)):
-            prompt = path / filename
-            if prompt.exists() and prompt.read_text(encoding="utf-8") != body:
-                raise ValueError(f"Prompt changed during review: {prompt}. Start a fresh review.")
-            prompt.write_text(body, encoding="utf-8")
-        reply = path / "reply.json"
-        if reply.exists():
-            try:
-                patch = checked_reply(
-                    reply.read_text(encoding="utf-8"),
-                    pack,
-                    source,
-                    previous=previous,
-                    final=final,
-                    detail=detail,
-                    mock=mock,
-                )
-            except (TypeError, KeyError, ValueError) as exc:
-                raise ValueError(f"Invalid saved evidence {reply}: {exc}") from exc
-            prepared.append((idx, pack, path, system, text, reply, patch))
-        elif request is None:
-            missing.append(str(reply))
+    text = review_user_prompt(pack, previous=None if final else previous)
+    if detail:
+        text += "\n本次是增补细图。请直接给出有依据的修订，仍不可辨认的位置保留不确定性。请勿再次请求细图。"
+    system = REVIEW_SYSTEM_PROMPT
+    if pack["brief"].get("pose_targets"):
+        system = ("" if final else system) + CHECK_PROMPT + (VERIFY_PROMPT if final else EDIT_PROMPT)
+        if final:
+            text = "仅验收实际渲染。核对原片与当前结果，按目标逐项报告。\n" + text.split("\n", 1)[1]
+    if joint and not final and not detail:
+        system += JOINT_PROMPT
+    path = pack["images"][0].parent
+    for name, body in (("system.txt", system), ("prompt.txt", text)):
+        file = path / name
+        if file.exists():
+            if file.read_text(encoding="utf-8") != body:
+                raise ValueError(f"Prompt changed during review: {file}. Start a fresh review.")
         else:
-            prepared.append((idx, pack, path, system, text, reply, None))
+            file.write_text(body, encoding="utf-8")
+    return system, text
 
-    if request is None:
-        return [item[6] for item in prepared], missing
 
-    pending = [item for item in prepared if item[6] is None]
+def _review_windows(args, source, previous, request, tag, *, base, replay, root, prior_checks,
+                    actors, concurrency, mock, joint, final=False, ids=None, prior_patches=()):
+    """Publish complete windows immediately. Always validate and merge in source order."""
+    from .review_schema import merge_reviews
+
+    folder = root.parent
+    detail = ids is not None
     workers = max(1, int(concurrency or 1))
-    if workers <= 1 or len(pending) <= 1:
-        patches = []
-        for _, pack, path, system, text, reply, cached in prepared:
-            if cached is not None:
-                patches.append(cached)
-                continue
-            request_id = f"{tag}/{path.name}"
-            attempt_text = text
-            for attempt in (1, 2):
-                raw = request(system, attempt_text, pack["images"], f"{request_id}/{attempt}")
-                (path / f"response_{attempt}.txt").write_text(raw, encoding="utf-8")
-                try:
-                    patch = checked_reply(
-                        raw, pack, source, previous=previous, final=final, detail=detail, mock=mock
-                    )
-                    if not final:
-                        merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
-                except (TypeError, KeyError, ValueError) as exc:
-                    if attempt == 2:
-                        raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
-                    attempt_text = _retry_prompt(text, raw, exc)
-                    (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
-                    continue
-                _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
-                patches.append(patch)
-                break
-        return patches, missing
+    parallel = request is not None and workers > 1
+    results = {}
+    prompts = {}
+    measurement = None
 
-    def _run_window(item):
-        idx, pack, path, system, text, reply, _ = item
+    def check(raw, pack):
+        return checked_reply(raw, pack, source, previous=previous, final=final, detail=detail, mock=mock)
+
+    def query(pack, prior, *, conflict=None):
+        path = pack["images"][0].parent
+        system, text = prompts[path]
         request_id = f"{tag}/{path.name}"
-        attempt_text = text
-        for attempt in (1, 2):
-            raw = request(system, attempt_text, pack["images"], f"{request_id}/{attempt}")
+        prompt = _retry_prompt(text, *conflict) if conflict else text
+        attempts = ("merge_retry",) if conflict else (1, 2)
+        for attempt in attempts:
+            if attempt != 1:
+                (path / "retry_prompt.txt").write_text(prompt, encoding="utf-8")
+            with timed(folder, tag + "/api"):
+                raw = request(system, prompt, pack["images"], f"{request_id}/{attempt}")
             (path / f"response_{attempt}.txt").write_text(raw, encoding="utf-8")
             try:
-                patch = checked_reply(
-                    raw, pack, source, previous=previous, final=final, detail=detail, mock=mock
-                )
+                patch = check(raw, pack)
                 if not final:
-                    merge_reviews([*prior_patches, patch], source, previous=previous)
+                    merge_reviews([*prior_patches, *prior, patch], source, previous=previous)
             except (TypeError, KeyError, ValueError) as exc:
-                if attempt == 2:
+                if attempt != 1:
                     raise ValueError(f"Invalid visual review {request_id}: {exc}") from exc
-                attempt_text = _retry_prompt(text, raw, exc)
-                (path / "retry_prompt.txt").write_text(attempt_text, encoding="utf-8")
+                prompt = _retry_prompt(text, raw, exc)
                 continue
-            _save(reply, {"pose_checks": patch["pose_checks"]} if final else patch)
-            return idx, patch, raw
-        raise AssertionError("unreachable")
+            _save(path / "reply.json", {"pose_checks": patch["pose_checks"]} if final else patch)
+            return patch, raw
 
-    results = {}
-    with ThreadPoolExecutor(max_workers=min(workers, len(pending))) as pool:
-        futures = [pool.submit(_run_window, item) for item in pending]
-        for fut in futures:
-            idx, patch, raw = fut.result()
-            results[idx] = (patch, raw)
+    def publish(pack):
+        if final and not pack["brief"].get("pose_targets"):
+            return
+        path = pack["images"][0].parent
+        prompts[path] = _prompt(pack, previous, final=final, detail=detail, joint=joint)
+        reply = path / "reply.json"
+        if not reply.exists():
+            if parallel:
+                results[path] = pool.submit(query, pack, ())
+            elif request is None:
+                _save(path / "ready.json", {"images": [i.name for i in pack["images"]],
+                                            "animation_sha256": pack["animation_sha256"]})
 
-    patches = []
-    for idx, pack, path, system, text, reply, cached in prepared:
-        if cached is not None:
-            patches.append(cached)
-            continue
-        patch, raw = results[idx]
-        if not final:
-            try:
-                merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
-            except (TypeError, KeyError, ValueError) as exc:
-                if reply.exists():
-                    reply.unlink()
-                request_id = f"{tag}/{path.name}"
-                retry_text = _retry_prompt(text, raw, exc)
-                (path / "retry_prompt.txt").write_text(retry_text, encoding="utf-8")
-                raw2 = request(system, retry_text, pack["images"], f"{request_id}/merge_retry")
-                (path / "response_merge_retry.txt").write_text(raw2, encoding="utf-8")
+    def precompute():
+        nonlocal measurement
+        if previous is None and not detail and len(source["frames"]) >= 64:
+            if not (folder / "work/measurements.npz").exists():
+                measurement = background.submit(_precompute, base, folder)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool, ThreadPoolExecutor(max_workers=1) as background:
+        with timed(folder, tag + "/pages"):
+            packs = _packs(base, replay, root / tag, args.review_window, ids, previous=previous,
+                           prior_checks=prior_checks, actor_ids=actors, publish=publish, precompute=precompute)
+        if final:
+            targets = [p for p in packs if p["brief"].get("pose_targets")]
+        else:
+            targets = packs
+        if request is None and getattr(args, "wait_for_replies", 0):
+            replies = [p["images"][0].parent / "reply.json" for p in targets]
+            waiting = [str(p) for p in replies if not p.exists()]
+            if waiting:
+                _pending(folder, waiting, wait=True)
+                with timed(folder, tag + "/chat_wait"):
+                    stop = time.monotonic() + args.wait_for_replies
+                    while waiting and time.monotonic() < stop:
+                        time.sleep(min(0.5, max(0, stop - time.monotonic())))
+                        waiting = [p for p in waiting if not Path(p).exists()]
+
+        patches, missing = [], []
+        for pack in targets:
+            path = pack["images"][0].parent
+            reply = path / "reply.json"
+            if path in results:
+                patch, raw = results[path].result()
+                if not final:
+                    try:
+                        merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
+                    except (TypeError, KeyError, ValueError) as exc:
+                        reply.unlink(missing_ok=True)
+                        patch, _ = query(pack, patches, conflict=(raw, exc))
+            elif reply.is_file():
                 try:
-                    patch = checked_reply(
-                        raw2, pack, source, previous=previous, final=final, detail=detail, mock=mock
-                    )
-                    merge_reviews([*prior_patches, *patches, patch], source, previous=previous)
-                except (TypeError, KeyError, ValueError) as exc2:
-                    raise ValueError(f"Invalid visual review {request_id}: {exc2}") from exc2
-                _save(reply, patch)
-        patches.append(patch)
-    return patches, missing
+                    patch = check(reply.read_text(encoding="utf-8"), pack)
+                except (TypeError, KeyError, ValueError) as exc:
+                    raise ValueError(f"Invalid saved evidence {reply}: {exc}") from exc
+            elif request is None:
+                missing.append(str(reply))
+                continue
+            else:
+                patch, _ = query(pack, patches)
+            patches.append(patch)
+        if measurement is not None:
+            measurement.result()
+        if not missing:
+            (root / "pending.json").unlink(missing_ok=True)
+        return packs, patches, missing
 
 
-def _pending(folder, missing):
+def _pending(folder, missing, wait=False):
     path = folder / "review_requests/pending.json"
     _save(path, missing)
+    action = "waiting for replies" if wait else "then repeat this command"
     print(
         f"[review] Chat: inspect system.txt, prompt.txt and all pose_sequence_*.jpg and gait_sequence_*.jpg. "
-        f"Write {len(missing)} reply.json file(s), then repeat this command. List: {path}",
+        f"Write {len(missing)} reply.json file(s), {action}. List: {path}",
         flush=True,
     )
     return {"mode": "pending", "replies": missing}
@@ -564,6 +583,10 @@ def _qa(base, folder, state):
     return selected
 
 
+def _fit_inputs(state):
+    return {**state, "evidence": {k: v for k, v in state["evidence"].items() if k != "notes"}}
+
+
 def run_review(args, *, request: Callable | None = None, mock=False, concurrency: int = 1):
     """Resume a review from source-aligned requests, then save the fit and its review status."""
     from .review_schema import merge_reviews, write_review
@@ -587,8 +610,11 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
     }
     _check_clip(clip, args)
     root = folder / "review_requests"
+    checkpoint = root / "config.json"
+    # Keep the original instructions for an interrupted legacy review.
+    version = read(checkpoint).get("pose_review_version") if checkpoint.exists() else 4
     config = {
-        "pose_review_version": 3,
+        "pose_review_version": 3 if version == 3 else 4,
         "review_actors": actors,
         **clip,
         "initial_data": _sha(base / "web/data.json"),
@@ -600,7 +626,6 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
         "rounds": args.review_rounds,
         "mock": mock,
     }
-    checkpoint = root / "config.json"
     if checkpoint.exists():
         if read(checkpoint) != config:
             raise ValueError("The input, window or fitting settings changed. Use a new review folder.")
@@ -611,6 +636,8 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
         (folder / name).mkdir(exist_ok=True)
     if _has_legacy_pitch(source["meta"]):
         base, _ = _updated_base(base, folder)
+    options = dict(base=base, root=root, actors=actors, concurrency=concurrency,
+                   joint=config["pose_review_version"] >= 4, mock=mock)
     previous = None
     history = []
     assessment = {"checks": []}
@@ -627,43 +654,17 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
             continue
         current = folder if previous else base
         print(f"[review] {tag}: comparing source images and original-camera WebGL render", flush=True)
-        packs = _packs(
-            base,
-            current,
-            path,
-            args.review_window,
-            previous=previous,
-            prior_checks=assessment["checks"],
-            actor_ids=actors,
-        )
-        patches, missing = _collect(
-            packs, source, previous, request, tag, mock=mock, concurrency=concurrency
+        packs, patches, missing = _review_windows(
+            args, source, previous, request, tag, replay=current, prior_checks=assessment["checks"], **options
         )
         if missing:
             return _pending(folder, missing)
         assessment = audit(packs, patches, source, mock)
         wanted = sorted({fid for patch in patches for fid in patch["detail_frames"]})
         if wanted:
-            more = _packs(
-                base,
-                current,
-                path / "detail",
-                args.review_window,
-                wanted,
-                previous=previous,
-                prior_checks=assessment["checks"],
-                actor_ids=actors,
-            )
-            details, missing = _collect(
-                more,
-                source,
-                previous,
-                request,
-                tag + "/detail",
-                detail=True,
-                mock=mock,
-                prior_patches=patches,
-                concurrency=concurrency,
+            more, details, missing = _review_windows(
+                args, source, previous, request, tag + "/detail", replay=current,
+                prior_checks=assessment["checks"], ids=wanted, prior_patches=patches, **options,
             )
             if missing:
                 return _pending(folder, missing)
@@ -671,13 +672,17 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
             assessment = audit([*packs, *more], patches, source, mock)
         state = merge_reviews(patches, source, previous=previous)
         state = write_review(state, base, folder)
-        changed = previous != state
+        # Evidence notes do not enter the solver or the WebGL scene. Keep the
+        # notes in the bundle, but do not spend a whole fit on a caption edit.
+        changed = previous is None or _fit_inputs(previous) != _fit_inputs(state)
         if changed:
             cache = folder / "work"
             if not (cache / "measurements.npz").exists():
-                prepare(base, cache)
-            fit(base, folder, args.device, steps)
-            export(base, folder, fast=True)
+                _precompute(base, folder)
+            with timed(folder, tag + "/fit"):
+                fit(base, folder, args.device, steps)
+            with timed(folder, tag + "/preview"):
+                export(base, folder, fast=True)
         if not changed and assessment["checks"]:
             assessment["animation_sha256"] = packs[0]["animation_sha256"]
         _save(path / "merged.json", state)
@@ -701,19 +706,11 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
     verification = 0
     if history[-1]["changed"] and not mock and any(f["players"] for f in frames):
         tag = "round_final"
-        packs = _packs(
-            base,
-            folder,
-            root / tag,
-            args.review_window,
-            previous=previous,
-            prior_checks=assessment["checks"],
-            actor_ids=actors,
+        packs, checks, missing = _review_windows(
+            args, source, previous, request, tag, replay=folder, prior_checks=assessment["checks"],
+            final=True, **options,
         )
         targets = [p for p in packs if p["brief"].get("pose_targets")]
-        checks, missing = _collect(
-            targets, source, previous, request, tag, final=True, concurrency=concurrency
-        )
         if missing:
             return _pending(folder, missing)
         verification = len(targets)
@@ -733,14 +730,17 @@ def run_review(args, *, request: Callable | None = None, mock=False, concurrency
     (root / "pending.json").unlink(missing_ok=True)
     # Directory names must not change exported scene files for the same reviewed source.
     sequence = f"{clip['first_frame']}_{clip['last_frame']}_{config['source'][:16]}"
-    _export(base, folder, args, sequence_id=sequence)
+    with timed(folder, "final_export"):
+        _export(base, folder, args, sequence_id=sequence)
     if assessment["checks"] and assessment["animation_sha256"] != _sha(folder / "web/smplx_anim.bin"):
         raise ValueError("Exported motion differs from the reviewed animation")
-    selected = _qa(base, folder, previous)
-    gait_summary = _gait_qa(folder, root / tag)
+    with timed(folder, "final_qa"):
+        selected = _qa(base, folder, previous)
+        gait_summary = _gait_qa(folder, root / tag)
     mode = "mock" if mock else ("api" if request is not None else "chat")
     target = args.freeze_review or folder / "review_bundle"
-    freeze_review(base, folder, target, portable=True)
+    with timed(folder, "freeze"):
+        freeze_review(base, folder, target, portable=True)
     return _complete(
         folder,
         {
@@ -768,7 +768,11 @@ def main():
     parser.add_argument("--export-offline-html", action="store_true")
     parser.add_argument("--render-videos", action="store_true")
     add_review_arguments(parser)
+    parser.add_argument("--wait-for-replies", type=int, default=0, metavar="SECONDS",
+                        help="Wait up to this many seconds per Chat batch. Default: exit when pending.")
     args = parser.parse_args()
+    if args.wait_for_replies < 0:
+        parser.error("--wait-for-replies must be nonnegative")
     if args.refit_review and not args.review_bundle:
         parser.error("--refit-review requires --review-bundle")
     if args.refresh_pitch and not args.review_bundle:

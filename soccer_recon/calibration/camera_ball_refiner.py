@@ -19,6 +19,8 @@ import argparse
 import hashlib
 import json
 import math
+import multiprocessing as mp
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -37,16 +39,27 @@ from soccer_recon.calibration.pitch_line_refiner import (
 CAMERA_REFINEMENT_VERSION = "ridge-k1-holdout-v1"
 
 
+def _parallel_read(fn, paths):
+    """Bound file operations on shared storage and keep the given order."""
+    if len(paths) < 16:
+        return list(map(fn, paths))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(fn, paths))
+
+
+def _image_stamp(path):
+    try:
+        stat = Path(path).stat()
+        return stat.st_size, stat.st_mtime_ns
+    except OSError:
+        return None
+
+
 def _camera_cache_key(recs, img_paths, pitch_length, pitch_width, refine_distortion):
     """Invalidate the whole shot if the median, camera seeds, or player masks may differ."""
     digest = hashlib.sha256()
     digest.update(json.dumps([float(pitch_length), float(pitch_width), refine_distortion]).encode())
-    for r, path in zip(recs, img_paths):
-        try:
-            stat = Path(path).stat()
-            stamp = (stat.st_size, stat.st_mtime_ns)
-        except OSError:
-            stamp = None
+    for r, stamp in zip(recs, _parallel_read(_image_stamp, img_paths)):
         inputs = [r["frame_id"], r["image"], stamp, r.get("camera_valid"), r.get("camera"),
                   [o.get("bbox_xyxy") for o in r.get("objects") or []], (r.get("ball") or {}).get("bbox_xyxy")]
         digest.update(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode())
@@ -82,7 +95,10 @@ def _current_camera(r, cache_key):
 
 def load_frame_records(seq_dir: Path):
     """Read once and order by absolute frame ID. JSON names may lack zero padding."""
-    pairs = [(path, json.loads(path.read_text(encoding="utf-8"))) for path in seq_dir.glob("*.json")]
+    def read(path):
+        return path, json.loads(path.read_text(encoding="utf-8"))
+
+    pairs = _parallel_read(read, list(seq_dir.glob("*.json")))
     if not pairs:
         raise FileNotFoundError(f"No frame JSON files found in {seq_dir}")
     pairs.sort(key=lambda pair: int(pair[1]["frame_id"]))
@@ -117,6 +133,37 @@ def _is_static_shot(sm_cams: List[Optional[tuple]]) -> bool:
     return rot_span_deg < 0.25 and f_span_rel < 0.02
 
 
+def _moving_camera(task):
+    """Return the compact camera only, never send full distance maps through IPC."""
+    i, path, camera, boxes, length, width = task
+    im = cv2.imread(path, cv2.IMREAD_COLOR)
+    if im is None:
+        return i, None
+    m1 = refine_camera_with_pitch_lines(
+        im, *camera, pitch_length=length, pitch_width=width,
+        exclude_boxes_xyxy=boxes, fix_camera_center=True, refine_distortion=False,
+    )
+    return i, {
+        "K": np.round(m1["K"], 4).tolist(),
+        "R": np.round(m1["R"], 6).tolist(),
+        "C": np.round(m1["C"], 4).tolist(),
+        "source": "method1_pitch_line_refiner_frame",
+        "accepted": bool(m1["accepted"]),
+        "line_dist_med_px": m1["line_dist_after_px"]["median"],
+    }
+
+
+def _moving_cameras(tasks, workers):
+    if workers <= 1 or len(tasks) < 8:
+        yield from map(_moving_camera, tasks)
+        return
+    # Spawn clean, CPU-only workers. Forking the process that ran CUDA or
+    # OpenCV's thread pool can deadlock. Preserve chronological order for LK.
+    with ProcessPoolExecutor(max_workers=min(workers, len(tasks)), mp_context=mp.get_context("spawn"),
+                             initializer=cv2.setNumThreads, initargs=(1,)) as pool:
+        yield from pool.map(_moving_camera, tasks)
+
+
 def refine_sequence_dir(
     seq_dir: Path,
     *,
@@ -128,7 +175,10 @@ def refine_sequence_dir(
     skip_if_present: bool = True,
     refine_distortion: bool = True,
     dry_run: bool = False,
+    workers: int = 1,
 ) -> Dict[str, Any]:
+    if workers < 1:
+        raise ValueError("workers must be positive")
     json_paths, recs = load_frame_records(seq_dir)
     img_paths = [str(seq_dir / r["image"]) for r in recs]
 
@@ -217,31 +267,19 @@ def refine_sequence_dir(
             # Moving broadcast camera: per-frame player-masked chalk-line refinement on keyframes / all frames
             n_acc = 0
             med_after_list = []
-            for i, (r, ip, cam_i) in enumerate(zip(recs, img_paths, sm_cams)):
-                if cam_i is None:
+            tasks = [
+                (i, ip, cam_i, [o["bbox_xyxy"] for o in r.get("objects", []) if o.get("bbox_xyxy")],
+                 pitch_length, pitch_width)
+                for i, (r, ip, cam_i) in enumerate(zip(recs, img_paths, sm_cams))
+                if cam_i is not None
+            ]
+            for i, block in _moving_cameras(tasks, workers):
+                if block is None:
                     continue
-                im = cv2.imread(ip, cv2.IMREAD_COLOR)
-                if im is None:
-                    continue
-                p_boxes = [o["bbox_xyxy"] for o in r.get("objects", []) if o.get("bbox_xyxy")]
-                m1 = refine_camera_with_pitch_lines(
-                    im, cam_i[0], cam_i[1], cam_i[2],
-                    pitch_length=pitch_length, pitch_width=pitch_width,
-                    exclude_boxes_xyxy=p_boxes,
-                    fix_camera_center=True,
-                    refine_distortion=False,
-                )
-                if m1["accepted"]:
+                refined_cams[i] = block
+                if block["accepted"]:
                     n_acc += 1
-                    med_after_list.append(m1["line_dist_after_px"]["median"])
-                refined_cams[i] = {
-                    "K": np.round(m1["K"], 4).tolist(),
-                    "R": np.round(m1["R"], 6).tolist(),
-                    "C": np.round(m1["C"], 4).tolist(),
-                    "source": "method1_pitch_line_refiner_frame",
-                    "accepted": bool(m1["accepted"]),
-                    "line_dist_med_px": m1["line_dist_after_px"]["median"],
-                }
+                    med_after_list.append(block["line_dist_med_px"])
             # Track missing broadcast cameras across midfield PnLCalib dropouts via fixed-tripod LK flow
             prop_info = propagate_missing_cameras_tripod_lk(recs, img_paths, sm_cams, refined_cams)
             m1_summary.update(
@@ -259,20 +297,22 @@ def refine_sequence_dir(
 
     uv_sub_map: Dict[int, List[float]] = {}
     if run_m2:
-        m2 = refine_sequence_ball_centers(recs, img_paths, bg_bgr=bg_bgr, max_shift_px=max_shift_px)
+        m2 = refine_sequence_ball_centers(recs, img_paths, bg_bgr=bg_bgr, max_shift_px=max_shift_px, workers=min(8, workers))
         uv_sub_map = {fid: r["uv_refined"] for fid, r in m2["per_frame"].items() if r["accepted"]}
         m2_summary.update(
             {k: m2[k] for k in ["n_detected", "n_accepted", "accept_rate", "shift_u_mean_px", "shift_v_mean_px", "shift_norm_median_px", "elapsed_ms"]}
         )
 
     if not dry_run:
-        for p_json, r, c_ref in zip(json_paths, recs, refined_cams):
+        def save_frame(item):
+            p_json, r, c_ref = item
             fid = int(r["frame_id"])
             if run_m1:
                 if c_ref is None:
                     # A failed fresh estimate must never resurrect a legacy transform.
                     r.pop("camera_refined", None)
                 else:
+                    c_ref = dict(c_ref)
                     c_ref.update(cache_version=CAMERA_REFINEMENT_VERSION, cache_key=key)
                     if not static_shot:
                         source = "tripod_lk_pinhole" if "tripod_lk" in c_ref["source"] else "moving_pinhole"
@@ -284,6 +324,14 @@ def refine_sequence_dir(
                 else:
                     r["ball"].pop("uv_subpixel", None)
             p_json.write_text(json.dumps(r, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+
+        items = zip(json_paths, recs, refined_cams)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=min(8, workers)) as pool:
+                list(pool.map(save_frame, items))
+        else:
+            for item in items:
+                save_frame(item)
 
     return {"sequence_dir": str(seq_dir), "dry_run": dry_run, "method1": m1_summary, "method2": m2_summary}
 

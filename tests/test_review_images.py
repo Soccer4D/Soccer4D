@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
@@ -203,6 +204,57 @@ class ReviewImagesTest(TestCase):
                 self.assertLess(page[100, 562, 0], 50)
                 self.assertGreater(page[163, 562, 0], 200)
             self.assertEqual(json.loads((pack["images"][0].parent / "brief.json").read_text()), brief)
+
+    def test_complete_window_can_be_reviewed_while_later_views_render(self):
+        from soccer_recon.reconstruction import review_multiview
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ids = list(range(101, 165))
+            self._dense_fixture(root, ids)
+            path = root / "web/motion.json"
+            motion = json.loads(path.read_text())
+            for frame in motion["frames"]:
+                frame["players"][0]["joints"]["pelvis"] = [-2, 0, 5]
+            path.write_text(json.dumps(motion))
+            first = Event()
+            published = []
+
+            def render(replay, output, jobs, *, _stream):
+                self.assertTrue(_stream)
+                output.mkdir()
+                results = []
+                for job in jobs:
+                    if job["frame_id"] == 133:
+                        self.assertTrue(first.wait(10), "first ready window was blocked on later frames")
+                    views = review_multiview._view_paths(output, job["frame_id"], job["id"])
+                    for view in views.values():
+                        temp = view.with_name("writing.jpg")
+                        self.assertTrue(cv2.imwrite(str(temp), np.full((164, 164, 3), 124, np.uint8)))
+                        temp.replace(view)
+                    results.append(dict(**job, **views))
+                return results
+
+            def ready(pack):
+                self.assertTrue(all(p.is_file() for p in pack["images"]))
+                brief = json.loads((pack["images"][0].parent / "brief.json").read_text())
+                self.assertEqual(pack["brief"], brief)
+                self.assertEqual([r["frame_id"] for r in brief["gait_views"]], pack["frame_ids"])
+                published.append(pack["window_id"])
+                first.set()
+
+            with (
+                patch.object(review, "capture_frames", side_effect=self._dense_capture),
+                patch.object(review_multiview, "render_multiview", side_effect=render),
+            ):
+                gait = {}
+                packs = review.make_review_pack(
+                    root, root, root / "out", frames_per_window=32, actor_ids=["p1"],
+                    dense=True, gait=gait, on_window=ready,
+                )
+            self.assertEqual(published, [1, 2])
+            self.assertEqual([p["window_id"] for p in packs], [1, 2])
+            self.assertEqual(gait["coverage"]["five_view_samples"], 64)
 
     def test_dense_detail_only_uses_requested_frames_and_no_players_still_has_four_images(self):
         with TemporaryDirectory() as tmp:
